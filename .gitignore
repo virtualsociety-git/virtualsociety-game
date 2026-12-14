@@ -1,0 +1,13 @@
+node_modules/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+
+# dist/ is committed on purpose. The deploy host builds in a 512 MB container,
+# which cannot hold the Vite build of this client (it needs several GB). The built
+# client is what runs in production, so it lives in the repository and the host
+# only installs the four runtime packages. After changing anything under src/,
+# run `npm run build` and commit dist/ with the change, or production keeps
+# serving the previous client.

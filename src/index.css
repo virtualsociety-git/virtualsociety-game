@@ -1,0 +1,246 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-display: 'Chakra Petch', system-ui, -apple-system, sans-serif;
+    --font-sans: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+  }
+
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: #070b14;
+    color: #f1f5f9;
+    font-family: var(--font-sans);
+    user-select: none;
+    -webkit-user-select: none;
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+  letter-spacing: 0.02em;
+}
+
+.font-mono-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.font-num {
+  font-family: var(--font-display);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+}
+
+/* VirtualSociety.top sleek high-contrast display typography (no heavy cartoon outline slop) */
+.arcade-stroke {
+  font-family: var(--font-display);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  text-shadow: 0 2px 6px rgba(3, 7, 18, 0.85);
+  letter-spacing: 0.03em;
+}
+
+.arcade-stroke-sm {
+  font-family: var(--font-display);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  text-shadow: 0 1px 4px rgba(3, 7, 18, 0.85);
+  letter-spacing: 0.025em;
+}
+
+.arcade-stroke-lg {
+  font-family: var(--font-display);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  text-shadow: 0 4px 16px rgba(6, 182, 212, 0.45), 0 2px 6px rgba(2, 6, 23, 0.95);
+  letter-spacing: 0.04em;
+}
+
+/* VirtualSociety.top Dark Obsidian Surface Tokens (Zero backdrop-filter over WebGL for 60fps!) */
+.vs-panel {
+  background: linear-gradient(180deg, rgba(13, 20, 38, 0.96) 0%, rgba(8, 12, 24, 0.98) 100%);
+  border: 1px solid rgba(56, 189, 248, 0.24);
+  box-shadow: 0 16px 42px rgba(2, 6, 23, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+.vs-surface {
+  background-color: rgba(15, 23, 42, 0.92);
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  box-shadow: 0 4px 14px rgba(2, 6, 23, 0.45);
+}
+
+.vs-btn-primary {
+  background: linear-gradient(135deg, #06b6d4 0%, #3b82f6 55%, #7c3aed 100%);
+  color: #ffffff;
+  border: 1px solid rgba(165, 243, 252, 0.45);
+  box-shadow: 0 6px 20px rgba(6, 182, 212, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.25);
+  transition: transform 140ms cubic-bezier(0.16, 1, 0.3, 1), filter 140ms ease;
+}
+
+.vs-btn-primary:hover:not(:disabled) {
+  filter: brightness(1.08);
+  transform: translateY(-1px);
+}
+
+.vs-btn-primary:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.vs-btn-secondary {
+  background-color: rgba(15, 23, 42, 0.94);
+  color: #e2e8f0;
+  border: 1px solid rgba(56, 189, 248, 0.32);
+  box-shadow: 0 4px 12px rgba(2, 6, 23, 0.4);
+  transition: transform 140ms cubic-bezier(0.16, 1, 0.3, 1), border-color 140ms ease, background-color 140ms ease;
+}
+
+.vs-btn-secondary:hover:not(:disabled) {
+  background-color: rgba(30, 41, 59, 0.96);
+  border-color: rgba(34, 211, 238, 0.6);
+  transform: translateY(-1px);
+}
+
+/* Re-themed legacy HUD/Modal classes to match VirtualSociety.top seamlessly */
+.arcade-panel {
+  background: linear-gradient(180deg, #0f172a 0%, #090e1c 100%);
+  border: 1.5px solid rgba(56, 189, 248, 0.32);
+  box-shadow: 0 20px 48px rgba(2, 6, 23, 0.8), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  color: #f1f5f9;
+}
+
+.arcade-pill-brown {
+  background-color: rgba(11, 17, 32, 0.92);
+  border: 1.5px solid rgba(56, 189, 248, 0.28);
+  box-shadow: 0 4px 14px rgba(2, 6, 23, 0.52), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+.arcade-bar-gold {
+  background: linear-gradient(90deg, #06b6d4 0%, #3b82f6 55%, #8b5cf6 100%);
+}
+
+.arcade-boost-rim {
+  background: linear-gradient(135deg, #22d3ee 0%, #6366f1 55%, #a855f7 100%);
+  border: 1.5px solid rgba(165, 243, 252, 0.45);
+  box-shadow: 0 6px 18px rgba(6, 182, 212, 0.3);
+  transition: transform 120ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.arcade-boost-rim:hover:not(:disabled) {
+  transform: translateY(-1px) scale(1.02);
+}
+
+.arcade-boost-rim:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.arcade-btn-gold {
+  background: linear-gradient(135deg, #06b6d4 0%, #2563eb 55%, #7c3aed 100%);
+  color: #ffffff;
+  border: 1.5px solid rgba(165, 243, 252, 0.42);
+  box-shadow: 0 6px 18px rgba(6, 182, 212, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  transition: transform 120ms cubic-bezier(0.16, 1, 0.3, 1), filter 120ms ease;
+}
+
+.arcade-btn-gold:hover:not(:disabled) {
+  filter: brightness(1.08);
+  transform: translateY(-1px);
+}
+
+.arcade-btn-gold:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.arcade-btn-green {
+  background: linear-gradient(135deg, #10b981 0%, #059669 100%);
+  color: #ffffff;
+  border: 1.5px solid rgba(110, 231, 183, 0.45);
+  box-shadow: 0 6px 16px rgba(16, 185, 129, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.2);
+  transition: transform 120ms cubic-bezier(0.16, 1, 0.3, 1), filter 120ms ease;
+}
+
+.arcade-btn-green:hover:not(:disabled) {
+  filter: brightness(1.08);
+  transform: translateY(-1px);
+}
+
+.arcade-btn-green:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.arcade-btn-cream {
+  background: linear-gradient(180deg, #1e293b 0%, #0f172a 100%);
+  color: #f8fafc;
+  border: 1.5px solid rgba(148, 163, 184, 0.34);
+  box-shadow: 0 4px 12px rgba(2, 6, 23, 0.45);
+  transition: transform 120ms cubic-bezier(0.16, 1, 0.3, 1), border-color 120ms ease;
+}
+
+.arcade-btn-cream:hover:not(:disabled) {
+  border-color: rgba(56, 189, 248, 0.55);
+  transform: translateY(-1px);
+}
+
+.arcade-btn-cream:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.arcade-cap-gold {
+  background: linear-gradient(135deg, #0ea5e9 0%, #6366f1 100%);
+  border: 1.5px solid rgba(186, 230, 253, 0.4);
+  box-shadow: 0 4px 12px rgba(14, 165, 233, 0.3);
+  transition: transform 120ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.arcade-cap-gold:hover:not(:disabled) {
+  filter: brightness(1.08);
+  transform: translateY(-1px);
+}
+
+.arcade-circle-btn {
+  background-color: rgba(11, 17, 32, 0.9);
+  border: 1.5px solid rgba(56, 189, 248, 0.35);
+  box-shadow: 0 4px 14px rgba(2, 6, 23, 0.55);
+  transition: transform 120ms cubic-bezier(0.16, 1, 0.3, 1), border-color 120ms ease;
+}
+
+.arcade-circle-btn:hover:not(:disabled) {
+  background-color: rgba(15, 23, 42, 0.96);
+  border-color: rgba(34, 211, 238, 0.7);
+  transform: translateY(-1px);
+}
+
+.arcade-dock-tab {
+  background-color: rgba(11, 17, 32, 0.88);
+  border-top: 1px solid rgba(56, 189, 248, 0.28);
+  border-right: 1px solid rgba(56, 189, 248, 0.28);
+  border-bottom: 1px solid rgba(56, 189, 248, 0.28);
+  transition: transform 120ms cubic-bezier(0.16, 1, 0.3, 1), background-color 120ms ease;
+}
+
+.arcade-dock-tab:hover:not(:disabled) {
+  background-color: rgba(15, 23, 42, 0.96);
+  transform: translateX(2px);
+}
+
+/* Custom sleek scrollbar for chat & leaderboard */
+.vs-scroll::-webkit-scrollbar {
+  width: 6px;
+}
+.vs-scroll::-webkit-scrollbar-track {
+  background: rgba(15, 23, 42, 0.4);
+}
+.vs-scroll::-webkit-scrollbar-thumb {
+  background: rgba(56, 189, 248, 0.35);
+  border-radius: 9999px;
+}
+.vs-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(56, 189, 248, 0.6);
+}
