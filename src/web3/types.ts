@@ -8,9 +8,12 @@ export interface FreenameRecord {
   value: string;
 }
 
+export type StorageStatus = 'ok' | 'read-only';
+
 export interface FreenameResolutionResult {
   domain: string;
   exists: boolean;
+  status?: 'resolved' | 'not_found' | 'unreadable' | 'unreachable';
   network?: string;
   tokenId?: string;
   tld?: string;
@@ -122,6 +125,8 @@ export interface LeaderboardEntry {
 export interface LeaderboardSubmissionResult {
   ranked: boolean;
   reason: string;
+  persisted?: boolean;
+  storage?: StorageStatus;
   recordedScore?: number;
   rank?: number;
   totalEntries?: number;

@@ -43,10 +43,14 @@ import {
   LeaderboardSubmissionResult,
   RankedMatchStatus,
   RemotePlayerState,
+  StorageStatus,
   Web3Identity,
   WsConnectionStatus,
 } from './web3/types';
-import { submitLeaderboardRun } from './web3/walletClient';
+import {
+  fetchCommunityStatus,
+  submitLeaderboardRun,
+} from './web3/walletClient';
 
 function readInitialPhase(): GamePhase {
   if (typeof window === 'undefined') return GamePhase.Title;
@@ -108,11 +112,17 @@ export default function App() {
   } | null>(null);
   const [submissionResult, setSubmissionResult] =
     useState<LeaderboardSubmissionResult | null>(null);
+  const [submissionError, setSubmissionError] = useState<string | null>(null);
+  const [submittingResult, setSubmittingResult] = useState<boolean>(false);
+  const [storageStatus, setStorageStatus] = useState<StorageStatus>('ok');
+  const submissionSeqRef = useRef<number>(0);
 
   const chatOpenRef = useRef(chatOpen);
   chatOpenRef.current = chatOpen;
   const identityRef = useRef(identity);
   identityRef.current = identity;
+  const progressionRef = useRef(progression);
+  progressionRef.current = progression;
   const vehicleRef = useRef(progression.selectedVehicle);
   vehicleRef.current = progression.selectedVehicle;
 
@@ -142,6 +152,15 @@ export default function App() {
       },
     });
     multiplayerClient.connect(null, activeLevel);
+    fetchCommunityStatus()
+      .then((st) => {
+        if (st.storage === 'read-only' || st.storage === 'ok') {
+          setStorageStatus(st.storage);
+        }
+      })
+      .catch(() => {
+        // Status banner defaults cleanly if unreachable before first request
+      });
 
     return () => {
       multiplayerClient.disconnect();
@@ -269,7 +288,10 @@ export default function App() {
       setQuestsOpen(false);
       setLeaderboardOpen(false);
       setDomainsOpen(false);
+      submissionSeqRef.current += 1;
       setSubmissionResult(null);
+      setSubmissionError(null);
+      setSubmittingResult(false);
       document.body.dataset.state = GamePhase.Playing;
       if (targetLevel !== undefined) {
         setActiveLevel(targetLevel);
@@ -340,16 +362,10 @@ export default function App() {
     slice: SpinWheelSlice | null;
     usedToken: boolean;
   } => {
-    let spinOut: { slice: SpinWheelSlice | null; usedToken: boolean } = {
-      slice: null,
-      usedToken: false,
-    };
-    setProgression((prev) => {
-      const res = executeLuckySpin(prev);
-      spinOut = { slice: res.slice, usedToken: res.usedToken };
-      return res.next;
-    });
-    return spinOut;
+    const res = executeLuckySpin(progressionRef.current);
+    progressionRef.current = res.next;
+    setProgression(res.next);
+    return { slice: res.slice, usedToken: res.usedToken };
   }, []);
 
   const handleSendChat = useCallback(
@@ -364,29 +380,13 @@ export default function App() {
     multiplayerClient.sendEmote(emote);
   }, []);
 
-  const handleRunFinished = useCallback((snap: RunSnapshot) => {
-    setSnapshot(snap);
-    setBestScore((prev) => Math.max(prev, snap.score));
-    setProgression((prev) => {
-      const prevStars = prev.districtStars[snap.level] ?? 0;
-      const nextStars = Math.max(prevStars, snap.starsEarned);
-      return {
-        ...prev,
-        coins: prev.coins + snap.coinsEarned,
-        spinTokens: prev.spinTokens + (snap.earnedSpinToken ? 1 : 0),
-        districtStars:
-          nextStars > prevStars
-            ? { ...prev.districtStars, [snap.level]: nextStars }
-            : prev.districtStars,
-      };
-    });
-    if (snap.outcome === OutcomeKind.Victory) {
-      setHighestUnlockedLevel((prev) => Math.max(prev, snap.level + 1));
-    }
+  const submitRunToServer = useCallback(
+    (snap: RunSnapshot, activeId: Web3Identity) => {
+      const seq = ++submissionSeqRef.current;
+      setSubmittingResult(true);
+      setSubmissionError(null);
+      setSubmissionResult(null);
 
-    // Submit run to server; only verified .virtualsociety domain-owner vs domain-owner matches update the Leaderboard
-    const activeId = identityRef.current;
-    if (activeId && snap.score > 0) {
       submitLeaderboardRun(activeId, {
         score: snap.score,
         level: snap.level,
@@ -394,24 +394,74 @@ export default function App() {
         maxCombo: snap.maxCombo,
         vehicleId: vehicleRef.current,
       })
-        .then((res) => setSubmissionResult(res))
-        .catch(() => {
-          // Non-fatal if offline
+        .then((res) => {
+          if (submissionSeqRef.current !== seq) return;
+          setSubmissionResult(res);
+          if (res.storage === 'read-only' || res.storage === 'ok') {
+            setStorageStatus(res.storage);
+          }
+        })
+        .catch((err) => {
+          if (submissionSeqRef.current !== seq) return;
+          setSubmissionError(
+            err instanceof Error
+              ? err.message
+              : 'Could not submit match result to the server.',
+          );
+        })
+        .finally(() => {
+          if (submissionSeqRef.current === seq) {
+            setSubmittingResult(false);
+          }
         });
-    } else if (!activeId) {
-      setSubmissionResult({
-        ranked: false,
-        reason:
-          'Guest and free sessions are casual only. Sign in with a verified .virtualsociety domain and play against another domain owner to rank.',
-      });
-    }
+    },
+    [],
+  );
 
-    setShopOpen(false);
-    setQuestsOpen(false);
-    pokoAudio.setMusicPlaying(false);
-    document.body.dataset.state = GamePhase.GameOver;
-    setPhase(GamePhase.GameOver);
-  }, []);
+  const handleRunFinished = useCallback(
+    (snap: RunSnapshot) => {
+      setSnapshot(snap);
+      setBestScore((prev) => Math.max(prev, snap.score));
+      setProgression((prev) => {
+        const prevStars = prev.districtStars[snap.level] ?? 0;
+        const nextStars = Math.max(prevStars, snap.starsEarned);
+        return {
+          ...prev,
+          coins: prev.coins + snap.coinsEarned,
+          spinTokens: prev.spinTokens + (snap.earnedSpinToken ? 1 : 0),
+          districtStars:
+            nextStars > prevStars
+              ? { ...prev.districtStars, [snap.level]: nextStars }
+              : prev.districtStars,
+        };
+      });
+      if (snap.outcome === OutcomeKind.Victory) {
+        setHighestUnlockedLevel((prev) => Math.max(prev, snap.level + 1));
+      }
+
+      // Submit run to server; only verified .virtualsociety domain-owner vs domain-owner matches update the Leaderboard
+      const activeId = identityRef.current;
+      if (activeId) {
+        submitRunToServer(snap, activeId);
+      } else {
+        submissionSeqRef.current += 1;
+        setSubmittingResult(false);
+        setSubmissionError(null);
+        setSubmissionResult({
+          ranked: false,
+          reason:
+            'Guest and free sessions are casual only. Sign in with a verified .virtualsociety domain and play against another domain owner to rank.',
+        });
+      }
+
+      setShopOpen(false);
+      setQuestsOpen(false);
+      pokoAudio.setMusicPlaying(false);
+      document.body.dataset.state = GamePhase.GameOver;
+      setPhase(GamePhase.GameOver);
+    },
+    [submitRunToServer],
+  );
 
   // Global keyboard shortcuts (strictly ignored when typing inside Chat or Domain inputs!)
   useEffect(() => {
@@ -441,6 +491,9 @@ export default function App() {
       if (isTypingTarget(e.target) || isTypingTarget(document.activeElement)) {
         return;
       }
+      if (e.metaKey || e.ctrlKey || e.altKey) {
+        return;
+      }
 
       if (
         phase === GamePhase.GameOver &&
@@ -448,6 +501,7 @@ export default function App() {
         !questsOpen &&
         !leaderboardOpen &&
         !domainsOpen &&
+        !chatOpen &&
         (e.code === 'Enter' || e.code === 'Space')
       ) {
         e.preventDefault();
@@ -559,6 +613,7 @@ export default function App() {
           identity={identity}
           onlinePlayers={onlinePlayers}
           wsStatus={wsStatus}
+          storageStatus={storageStatus}
           onIdentityChange={setIdentity}
           onSelectLevel={(lvl) => setActiveLevel(lvl)}
           onStart={() => startPlaying(activeLevel)}
@@ -632,6 +687,14 @@ export default function App() {
           currentLevel={activeLevel}
           identity={identity}
           submissionResult={submissionResult}
+          submissionError={submissionError}
+          submittingResult={submittingResult}
+          storageStatus={storageStatus}
+          onRetrySubmit={() => {
+            if (snapshot && identityRef.current) {
+              submitRunToServer(snapshot, identityRef.current);
+            }
+          }}
           onResume={() => {
             document.body.dataset.state = GamePhase.Playing;
             setPhase(GamePhase.Playing);
@@ -673,6 +736,7 @@ export default function App() {
         open={leaderboardOpen}
         identity={identity}
         onlineCount={onlineCount}
+        storageStatus={storageStatus}
         onClose={() => setLeaderboardOpen(false)}
       />
 

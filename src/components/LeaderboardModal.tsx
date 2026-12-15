@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   ChevronDown,
   ChevronUp,
   Clock,
@@ -12,13 +13,18 @@ import {
   X,
 } from 'lucide-react';
 import { pokoAudio } from '../game/audio';
-import { LeaderboardEntry, Web3Identity } from '../web3/types';
+import {
+  LeaderboardEntry,
+  StorageStatus,
+  Web3Identity,
+} from '../web3/types';
 import { fetchLeaderboard } from '../web3/walletClient';
 
 interface LeaderboardModalProps {
   open: boolean;
   identity: Web3Identity | null;
   onlineCount: number;
+  storageStatus?: StorageStatus;
   onClose: () => void;
 }
 
@@ -39,10 +45,12 @@ export const LeaderboardModal: React.FC<LeaderboardModalProps> = ({
   open,
   identity,
   onlineCount,
+  storageStatus = 'ok',
   onClose,
 }) => {
   const [entries, setEntries] = useState<LeaderboardEntry[]>([]);
   const [verifiedOnline, setVerifiedOnline] = useState<number>(0);
+  const [serverStorage, setServerStorage] = useState<StorageStatus>(storageStatus);
   const [expandedRowId, setExpandedRowId] = useState<string | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
@@ -54,6 +62,9 @@ export const LeaderboardModal: React.FC<LeaderboardModalProps> = ({
       const data = await fetchLeaderboard();
       setEntries(data.entries);
       setVerifiedOnline(data.verifiedOnline);
+      if (data.storage === 'read-only' || data.storage === 'ok') {
+        setServerStorage(data.storage);
+      }
     } catch (err) {
       setError(
         err instanceof Error ? err.message : 'Unable to fetch leaderboard.',
@@ -141,8 +152,17 @@ export const LeaderboardModal: React.FC<LeaderboardModalProps> = ({
           </span>
         </div>
 
+        {serverStorage === 'read-only' && (
+          <div className="rounded-xl bg-amber-950/70 border border-amber-500/40 px-4 py-2.5 flex items-center gap-2 text-xs text-amber-200">
+            <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0" />
+            <span>
+              Server storage is read-only — current rankings live in memory only and will not survive a server restart.
+            </span>
+          </div>
+        )}
+
         {/* Table Body */}
-        <div className="flex-1 overflow-y-auto vs-scroll border border-slate-800 rounded-xl bg-slate-950/75">
+        <div className="flex-1 overflow-auto vs-scroll border border-slate-800 rounded-xl bg-slate-950/75">
           {error ? (
             <div className="p-8 text-center text-sm text-rose-300">{error}</div>
           ) : loading && entries.length === 0 ? (

@@ -1,8 +1,20 @@
 import React from 'react';
-import { Info, ShieldCheck, Trophy } from 'lucide-react';
+import {
+  AlertTriangle,
+  Info,
+  Maximize2,
+  Minimize2,
+  ShieldCheck,
+  Trophy,
+} from 'lucide-react';
 import { pokoAudio } from '../game/audio';
 import { GamePhase, OutcomeKind, RunSnapshot } from '../game/types';
-import { LeaderboardSubmissionResult, Web3Identity } from '../web3/types';
+import { useFullscreen } from '../game/useFullscreen';
+import {
+  LeaderboardSubmissionResult,
+  StorageStatus,
+  Web3Identity,
+} from '../web3/types';
 
 interface StatusModalProps {
   phase: GamePhase;
@@ -10,6 +22,10 @@ interface StatusModalProps {
   currentLevel: number;
   identity: Web3Identity | null;
   submissionResult: LeaderboardSubmissionResult | null;
+  submissionError?: string | null;
+  submittingResult?: boolean;
+  storageStatus?: StorageStatus;
+  onRetrySubmit?: () => void;
   onResume: () => void;
   onRestart: () => void;
   onNextLevel: () => void;
@@ -24,6 +40,10 @@ export const StatusModal: React.FC<StatusModalProps> = ({
   currentLevel,
   identity,
   submissionResult,
+  submissionError = null,
+  submittingResult = false,
+  storageStatus = 'ok',
+  onRetrySubmit,
   onResume,
   onRestart,
   onNextLevel,
@@ -31,6 +51,12 @@ export const StatusModal: React.FC<StatusModalProps> = ({
   onOpenLeaderboard,
   onBackToTitle,
 }) => {
+  const {
+    supported: fullscreenSupported,
+    isFullscreen,
+    toggleFullscreen,
+  } = useFullscreen();
+
   if (phase !== GamePhase.Paused && phase !== GamePhase.GameOver) {
     return null;
   }
@@ -39,15 +65,19 @@ export const StatusModal: React.FC<StatusModalProps> = ({
   const isVictory = snapshot?.outcome === OutcomeKind.Victory;
   const isBreakdown = snapshot?.outcome === OutcomeKind.Breakdown;
   const starsEarned = snapshot?.starsEarned ?? 0;
+  const isReadOnlyStorage =
+    submissionResult?.storage === 'read-only' ||
+    submissionResult?.persisted === false ||
+    storageStatus === 'read-only';
 
   return (
     <div
-      className="fixed inset-0 z-30 flex items-center justify-center p-4 bg-black/65"
+      className="fixed inset-0 z-30 flex items-center justify-center p-4 bg-black/65 overflow-y-auto"
       role="dialog"
       aria-modal="true"
       aria-labelledby="modal-heading"
     >
-      <div className="pointer-events-auto arcade-panel rounded-2xl p-5 sm:p-6 w-full max-w-md flex flex-col gap-4">
+      <div className="pointer-events-auto arcade-panel rounded-2xl p-4 sm:p-6 w-full max-w-md my-auto flex flex-col gap-4">
         {isPaused ? (
           <>
             <div className="arcade-pill-brown rounded-xl px-4 py-3 text-center">
@@ -93,7 +123,7 @@ export const StatusModal: React.FC<StatusModalProps> = ({
                   pokoAudio.playUiClick();
                   onResume();
                 }}
-                className="arcade-btn-gold w-full py-3 px-5 rounded-xl cursor-pointer whitespace-nowrap"
+                className="arcade-btn-gold w-full py-3 px-4 rounded-xl cursor-pointer text-center"
               >
                 <span className="arcade-stroke text-white text-lg">
                   RESUME ARENA
@@ -106,7 +136,7 @@ export const StatusModal: React.FC<StatusModalProps> = ({
                     pokoAudio.playUiClick();
                     onOpenShop();
                   }}
-                  className="arcade-btn-green py-2.5 px-4 rounded-xl cursor-pointer whitespace-nowrap"
+                  className="arcade-btn-green py-2.5 px-3 rounded-xl cursor-pointer text-center"
                 >
                   <span className="arcade-stroke-sm text-white text-sm">
                     GARAGE SHOP
@@ -118,20 +148,40 @@ export const StatusModal: React.FC<StatusModalProps> = ({
                     pokoAudio.playUiClick();
                     onRestart();
                   }}
-                  className="arcade-btn-cream py-2.5 px-4 rounded-xl cursor-pointer whitespace-nowrap"
+                  className="arcade-btn-cream py-2.5 px-3 rounded-xl cursor-pointer text-center"
                 >
                   <span className="arcade-stroke-sm text-white text-sm">
                     RESTART STAGE
                   </span>
                 </button>
               </div>
+              {fullscreenSupported && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    pokoAudio.playUiClick();
+                    toggleFullscreen();
+                  }}
+                  aria-pressed={isFullscreen}
+                  className="arcade-btn-cream w-full py-2.5 px-4 rounded-xl cursor-pointer flex items-center justify-center gap-2 text-center"
+                >
+                  {isFullscreen ? (
+                    <Minimize2 className="w-4 h-4 text-cyan-300 shrink-0" />
+                  ) : (
+                    <Maximize2 className="w-4 h-4 text-cyan-300 shrink-0" />
+                  )}
+                  <span className="arcade-stroke-sm text-slate-100 text-sm">
+                    {isFullscreen ? 'EXIT FULLSCREEN' : 'ENTER FULLSCREEN'}
+                  </span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {
                   pokoAudio.playUiClick();
                   onBackToTitle();
                 }}
-                className="arcade-btn-cream w-full py-2.5 px-5 rounded-xl cursor-pointer whitespace-nowrap"
+                className="arcade-btn-cream w-full py-2.5 px-4 rounded-xl cursor-pointer text-center"
               >
                 <span className="arcade-stroke-sm text-slate-200 text-sm">
                   VIRTUALSOCIETY LOBBY
@@ -214,8 +264,37 @@ export const StatusModal: React.FC<StatusModalProps> = ({
               </div>
             </div>
 
-            {/* Domain-Owner Ranked Match vs Casual Run Status Callout */}
-            {submissionResult?.ranked ? (
+            {/* Domain-Owner Ranked Match vs Casual Run vs Submission Error Callout */}
+            {submittingResult ? (
+              <div className="rounded-xl bg-slate-900/90 border border-cyan-500/35 px-3.5 py-2.5 flex items-center gap-2 text-xs text-slate-200">
+                <Info className="w-4 h-4 text-cyan-300 shrink-0" />
+                <span>Recording shift result with VirtualSociety server...</span>
+              </div>
+            ) : submissionError ? (
+              <div className="rounded-xl bg-rose-950/75 border border-rose-500/45 px-3.5 py-2.5 flex items-start gap-2 text-xs">
+                <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                <div className="min-w-0 flex-1">
+                  <div className="font-semibold text-rose-100">
+                    Rank Submission Failed
+                  </div>
+                  <p className="text-[11px] text-rose-200/90 leading-snug mt-0.5 break-words">
+                    {submissionError}
+                  </p>
+                </div>
+                {onRetrySubmit && identity && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      pokoAudio.playUiClick();
+                      onRetrySubmit();
+                    }}
+                    className="text-cyan-300 hover:text-cyan-200 font-semibold cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    Retry
+                  </button>
+                )}
+              </div>
+            ) : submissionResult?.ranked ? (
               <div className="rounded-xl bg-slate-900/95 border border-emerald-500/45 px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
                 <div className="flex items-center gap-2 min-w-0">
                   <Trophy className="w-4 h-4 text-amber-400 shrink-0" />
@@ -232,6 +311,11 @@ export const StatusModal: React.FC<StatusModalProps> = ({
                           'Verified Owner'}
                       </span>
                     </div>
+                    {isReadOnlyStorage && (
+                      <div className="text-[11px] text-amber-300 mt-0.5">
+                        In-memory only: server storage is read-only.
+                      </div>
+                    )}
                   </div>
                 </div>
                 <button
@@ -240,7 +324,7 @@ export const StatusModal: React.FC<StatusModalProps> = ({
                     pokoAudio.playUiClick();
                     onOpenLeaderboard();
                   }}
-                  className="text-cyan-300 hover:text-cyan-200 font-semibold cursor-pointer whitespace-nowrap"
+                  className="text-cyan-300 hover:text-cyan-200 font-semibold cursor-pointer whitespace-nowrap shrink-0"
                 >
                   View Board
                 </button>
@@ -294,7 +378,7 @@ export const StatusModal: React.FC<StatusModalProps> = ({
                       pokoAudio.playUiClick();
                       onNextLevel();
                     }}
-                    className="arcade-btn-gold w-full py-3.5 px-5 rounded-xl cursor-pointer whitespace-nowrap"
+                    className="arcade-btn-gold w-full py-3.5 px-4 rounded-xl cursor-pointer text-center"
                   >
                     <span className="arcade-stroke text-white text-lg">
                       NEXT DISTRICT (STAGE {(snapshot?.level ?? currentLevel) + 1})
@@ -307,7 +391,7 @@ export const StatusModal: React.FC<StatusModalProps> = ({
                         pokoAudio.playUiClick();
                         onOpenShop();
                       }}
-                      className="arcade-btn-green py-2.5 px-4 rounded-xl cursor-pointer whitespace-nowrap"
+                      className="arcade-btn-green py-2.5 px-3 rounded-xl cursor-pointer text-center"
                     >
                       <span className="arcade-stroke-sm text-white text-sm">
                         GARAGE &amp; SPIN
@@ -319,7 +403,7 @@ export const StatusModal: React.FC<StatusModalProps> = ({
                         pokoAudio.playUiClick();
                         onBackToTitle();
                       }}
-                      className="arcade-btn-cream py-2.5 px-4 rounded-xl cursor-pointer whitespace-nowrap"
+                      className="arcade-btn-cream py-2.5 px-3 rounded-xl cursor-pointer text-center"
                     >
                       <span className="arcade-stroke-sm text-white text-sm">
                         LOBBY
@@ -336,7 +420,7 @@ export const StatusModal: React.FC<StatusModalProps> = ({
                       pokoAudio.playUiClick();
                       onRestart();
                     }}
-                    className="arcade-btn-gold w-full py-3.5 px-5 rounded-xl cursor-pointer whitespace-nowrap"
+                    className="arcade-btn-gold w-full py-3.5 px-4 rounded-xl cursor-pointer text-center"
                   >
                     <span className="arcade-stroke text-white text-lg">
                       TRY AGAIN
@@ -349,7 +433,7 @@ export const StatusModal: React.FC<StatusModalProps> = ({
                         pokoAudio.playUiClick();
                         onOpenShop();
                       }}
-                      className="arcade-btn-green py-2.5 px-4 rounded-xl cursor-pointer whitespace-nowrap"
+                      className="arcade-btn-green py-2.5 px-3 rounded-xl cursor-pointer text-center"
                     >
                       <span className="arcade-stroke-sm text-white text-sm">
                         GARAGE SHOP
@@ -361,7 +445,7 @@ export const StatusModal: React.FC<StatusModalProps> = ({
                         pokoAudio.playUiClick();
                         onBackToTitle();
                       }}
-                      className="arcade-btn-cream py-2.5 px-4 rounded-xl cursor-pointer whitespace-nowrap"
+                      className="arcade-btn-cream py-2.5 px-3 rounded-xl cursor-pointer text-center"
                     >
                       <span className="arcade-stroke-sm text-white text-sm">
                         LOBBY
@@ -377,3 +461,4 @@ export const StatusModal: React.FC<StatusModalProps> = ({
     </div>
   );
 };
+

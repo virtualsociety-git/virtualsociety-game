@@ -282,6 +282,10 @@ export class RemotePlayerRigManager {
 
   private disposeEntry(entry: RemoteRigEntry) {
     this.group.remove(entry.truck.root);
+    for (const bodyMat of entry.truck.bodyMaterials) {
+      bodyMat.dispose();
+    }
+    entry.truck.taillightMat.dispose();
     const mat = entry.nameplate.material as THREE.SpriteMaterial;
     mat.map?.dispose();
     mat.dispose();

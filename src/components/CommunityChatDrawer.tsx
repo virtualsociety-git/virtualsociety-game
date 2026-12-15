@@ -57,8 +57,9 @@ export const CommunityChatDrawer: React.FC<CommunityChatDrawerProps> = ({
 
   const visibleMessages = messages.filter((m) =>
     tab === 'district'
-      ? m.channel === 'global' || m.roomLevel === currentLevel
-      : true,
+      ? (m.channel === 'district' && m.roomLevel === currentLevel) ||
+        m.kind === 'milestone'
+      : m.channel === 'global',
   );
 
   useEffect(() => {
@@ -73,6 +74,7 @@ export const CommunityChatDrawer: React.FC<CommunityChatDrawerProps> = ({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!identity || wsStatus !== 'connected') return;
     const trimmed = draft.trim();
     if (!trimmed) return;
     onSendMessage(trimmed, tab === 'district' ? 'district' : 'global');
@@ -251,7 +253,7 @@ export const CommunityChatDrawer: React.FC<CommunityChatDrawerProps> = ({
                 <button
                   key={em}
                   type="button"
-                  disabled={!identity}
+                  disabled={!identity || wsStatus !== 'connected'}
                   onClick={() => {
                     onSendEmote(em);
                     pokoAudio.playUiClick();
@@ -276,17 +278,19 @@ export const CommunityChatDrawer: React.FC<CommunityChatDrawerProps> = ({
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
               maxLength={240}
-              disabled={!identity}
+              disabled={!identity || wsStatus !== 'connected'}
               placeholder={
-                identity
-                  ? `Message as ${identity.displayName}...`
-                  : 'Sign in on Lobby to chat...'
+                !identity
+                  ? 'Sign in on Lobby to chat...'
+                  : wsStatus !== 'connected'
+                    ? 'Reconnecting to live chat...'
+                    : `Message as ${identity.displayName}...`
               }
               className="flex-1 h-9 rounded-lg bg-slate-900 border border-slate-700 focus:border-cyan-400 focus:outline-none px-3 text-xs text-white placeholder:text-slate-500 disabled:opacity-50"
             />
             <button
               type="submit"
-              disabled={!identity || !draft.trim()}
+              disabled={!identity || wsStatus !== 'connected' || !draft.trim()}
               aria-label="Send message"
               className="vs-btn-primary w-9 h-9 rounded-lg flex items-center justify-center cursor-pointer disabled:opacity-40 shrink-0"
             >

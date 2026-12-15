@@ -1,6 +1,7 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
 import { Globe, MessageSquare, ShieldCheck, Trophy } from 'lucide-react';
 import { resetTouchControls, touchControls } from '../game/touchControls';
+import { useIsTouchDevice } from '../game/useIsTouchDevice';
 import {
   GeneratedCity,
   HazardKind,
@@ -202,6 +203,7 @@ export const GameHud: React.FC<GameHudProps> = ({
   const [steerUiSide, setSteerUiSide] = useState<'none' | 'left' | 'right'>('none');
   const [gasPressed, setGasPressed] = useState(false);
   const [brakePressed, setBrakePressed] = useState(false);
+  const isTouchDevice = useIsTouchDevice();
 
   useEffect(() => {
     return () => {
@@ -1198,14 +1200,18 @@ export const GameHud: React.FC<GameHudProps> = ({
                 ) : hud.rocketStartStatus === 'sputter' ? (
                   'TOO EARLY! RELEASE & HOLD ON 1!'
                 ) : hud.countdownStage === 1 ? (
-                  <>
-                    <span className="md:hidden">
-                      HOLD SCREEN NOW FOR ROCKET START!
-                    </span>
-                    <span className="hidden md:inline">
-                      HOLD GAS [W / ▲] NOW FOR ROCKET START!
-                    </span>
-                  </>
+                  isTouchDevice ? (
+                    'HOLD GAS NOW FOR ROCKET START!'
+                  ) : (
+                    <>
+                      <span className="md:hidden">
+                        HOLD GAS NOW FOR ROCKET START!
+                      </span>
+                      <span className="hidden md:inline">
+                        HOLD GAS [W / ▲] NOW FOR ROCKET START!
+                      </span>
+                    </>
+                  )
                 ) : (
                   'SPOT YOUR ROUTE · READY ON 1!'
                 )}

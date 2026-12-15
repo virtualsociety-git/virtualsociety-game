@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import { ethers } from 'ethers';
 import express from 'express';
@@ -9,20 +10,146 @@ import { WebSocket, WebSocketServer } from 'ws';
 
 dotenv.config();
 
-const PORT = Number(process.env.PORT) || 3000;
-const IS_PROD = process.env.NODE_ENV === 'production';
-const FREENAME_API_BASE = 'https://apis.freename.io';
+const DEFAULT_PORT = Number(process.env.PORT) || 3000;
+const DEFAULT_FREENAME_API_BASE =
+  process.env.FREENAME_API_BASE || 'https://apis.freename.io';
+const DEFAULT_FREENAME_METADATA_BASE = 'https://metadata.freename.io';
+export const FREENAME_POLYGON_CONTRACT =
+  '0x465ea4967479a96d4490d575b5a6cc2b4a4bee65';
+export const FREENAME_OPENSEA_COLLECTION_URL =
+  'https://opensea.io/collection/freename-domains';
+const DEFAULT_POLYGON_RPC_URLS = [
+  'https://polygon-bor-rpc.publicnode.com',
+  'https://1rpc.io/matic',
+  'https://polygon.llamarpc.com',
+];
 const TLD = 'virtualsociety';
+const MAX_LEADERBOARD_ENTRIES = 200;
+const DEFAULT_RECONNECT_GRACE_MS = 120_000;
+const DEFAULT_MIN_RUN_DURATION_MS = 6_000;
 
-// Ephemeral HMAC key if SESSION_SECRET is not provided in environment
-const SESSION_SECRET =
-  process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16
-    ? process.env.SESSION_SECRET
-    : crypto.randomBytes(32).toString('hex');
+export interface DiscoveredPolygonDomain {
+  domain: string;
+  name: string;
+  tokenId: string;
+  network: 'POLYGON';
+  gatewayUrl: string;
+}
 
-// Persistent state file strictly confined within workspace ./data
-const DATA_DIR = path.resolve(process.cwd(), 'data');
-const DB_FILE = path.resolve(DATA_DIR, 'virtualsociety-state.json');
+export type TokenOwnerCheckResult =
+  | { status: 'ok'; owner: string }
+  | { status: 'not_found' }
+  | { status: 'unavailable' };
+
+export interface PolygonCollectionVerifier {
+  discoverOwnedDomains(
+    walletAddress: string,
+    opts?: { bypassCache?: boolean },
+  ): Promise<{
+    status: 'ok' | 'unavailable';
+    domains: DiscoveredPolygonDomain[];
+  }>;
+  verifyTokenOwner(
+    tokenId: string,
+    opts?: { bypassCache?: boolean },
+  ): Promise<TokenOwnerCheckResult>;
+}
+
+export interface ServerLogger {
+  info: (...args: unknown[]) => void;
+  warn: (...args: unknown[]) => void;
+  error: (...args: unknown[]) => void;
+}
+
+export interface ServerOptions {
+  port?: number;
+  isProd?: boolean;
+  dataDir?: string;
+  distDir?: string;
+  sessionSecret?: string;
+  freenameApiBase?: string;
+  freenameTimeoutMs?: number;
+  polygonRpcUrls?: string[] | null;
+  polygonVerifier?: PolygonCollectionVerifier | null;
+  trustProxy?: boolean | number | string;
+  reconnectGraceMs?: number;
+  minRunDurationMs?: number;
+  logger?: ServerLogger;
+  mountVite?: boolean;
+  frameAncestors?: string;
+}
+
+export type StorageStatus = 'ok' | 'read-only';
+
+/**
+ * Pure plausibility ceiling derived directly from src/game/rules.ts (calculateDeliveryScore)
+ * and src/components/GameCanvas.tsx non-delivery bonuses.
+ */
+export function computeMaxPlausibleRawScore(params: {
+  deliveredCount: number;
+  level: number;
+  maxCombo: number;
+  runDurationMs?: number;
+}): number {
+  const safeDeliveries = Math.max(
+    0,
+    Math.min(30, Math.floor(Number(params.deliveredCount) || 0)),
+  );
+  const safeLevel = Math.max(
+    1,
+    Math.min(50, Math.floor(Number(params.level) || 1)),
+  );
+  const submittedMaxCombo = Math.max(
+    0,
+    Math.min(60, Math.floor(Number(params.maxCombo) || 0)),
+  );
+
+  const hasDuration =
+    params.runDurationMs !== undefined && Number.isFinite(params.runDurationMs);
+  const durationSec = hasDuration
+    ? Math.max(0, Number(params.runDurationMs) / 1000)
+    : null;
+  const effectiveDeliveries =
+    durationSec !== null
+      ? Math.min(safeDeliveries, Math.max(1, Math.floor(durationSec / 1.2) + 2))
+      : safeDeliveries;
+
+  // Per-delivery constants from src/game/rules.ts calculateDeliveryScore():
+  // - Highest kindBase + parcel-specific bonus: HotExpress = 210 + 110 (thermal) = 320
+  //   (Large = 260, Fragile = 185 + 90 pristine = 275, Small = 150)
+  // - Level bonus = (level - 1) * 25
+  // - Toss bonus = 75, Bullseye bonus = 85, VIP bonus (Mayor w/ 0 tickets) = 120
+  // -> preComboPerParcel = 320 + 75 + 85 + 120 + (level - 1) * 25 = 600 + (level - 1) * 25
+  // - Each delivery advances combo by +1 (normal) or +2 (bullseye), so after i deliveries
+  //   combo is at most 2 * i (and bounded by submittedMaxCombo when positive).
+  // - comboMultiplier(c) = (1 + (c - 1) * 0.25) * (c >= 4 ? 1.25 : 1.0)
+  // - GameCanvas.tsx also awards +150 boomerang bonus on boomerang stops.
+  const preComboPerParcel = 600 + (safeLevel - 1) * 25;
+  const maxReachableCombo = Math.max(
+    effectiveDeliveries,
+    Math.min(
+      effectiveDeliveries * 2,
+      submittedMaxCombo > 0 ? submittedMaxCombo : effectiveDeliveries * 2,
+    ),
+  );
+
+  let deliveryPointsCap = 0;
+  for (let i = 1; i <= effectiveDeliveries; i++) {
+    const c = Math.min(maxReachableCombo, 2 * i);
+    const isFever = c >= 4;
+    const mult = (1 + (c - 1) * 0.25) * (isFever ? 1.25 : 1.0);
+    deliveryPointsCap += Math.round(preComboPerParcel * mult) + 150;
+  }
+
+  // Non-delivery points in GameCanvas.tsx:
+  // Rocket Start (75) + Rival Courier Zoomy Blitz (250) + Time-Left mastery (<= ~190s * 15 = 2,850)
+  // + Canal Ramps (80), Green Wave (75), Espresso (65), Garage (55), Ducks (95), Hydrants (40), Near-Misses (45 each)
+  const nonDeliveryBonusCap =
+    durationSec !== null
+      ? Math.min(6_000, 3_000 + Math.round(durationSec * 200))
+      : 6_000;
+  return deliveryPointsCap + nonDeliveryBonusCap;
+}
 
 interface OwnedDomainInfo {
   name: string;
@@ -197,6 +324,7 @@ function extractAssignedDomainName(domain: string): string {
 /**
  * Lightweight per-IP sliding-window HTTP rate limiter to protect public auth,
  * Freename resolution, and leaderboard endpoints from abuse/DoS.
+ * Uses Express req.ip (respecting app.set('trust proxy', ...)) rather than spoofable X-Forwarded-For[0].
  */
 function createHttpRateLimiter(maxRequests: number, windowMs: number) {
   const buckets = new Map<string, { count: number; resetAt: number }>();
@@ -206,14 +334,16 @@ function createHttpRateLimiter(maxRequests: number, windowMs: number) {
     res: express.Response,
     next: express.NextFunction,
   ) => {
-    const ip =
-      (typeof req.headers['x-forwarded-for'] === 'string'
-        ? req.headers['x-forwarded-for'].split(',')[0].trim()
-        : req.socket.remoteAddress) || 'unknown';
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
     const now = Date.now();
-    if (buckets.size > 5000) {
+    if (buckets.size >= 5000) {
       for (const [k, v] of buckets.entries()) {
         if (now > v.resetAt) buckets.delete(k);
+      }
+      while (buckets.size >= 5000) {
+        const oldestKey = buckets.keys().next().value;
+        if (oldestKey === undefined) break;
+        buckets.delete(oldestKey);
       }
     }
     const existing = buckets.get(ip);
@@ -243,22 +373,25 @@ function sanitizeChatText(raw: unknown): string {
 }
 
 // HMAC-SHA256 stateless Bearer token helpers
-function signSessionToken(payload: SessionPayload): string {
+function signSessionToken(payload: SessionPayload, secret: string): string {
   const data = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
   const sig = crypto
-    .createHmac('sha256', SESSION_SECRET)
+    .createHmac('sha256', secret)
     .update(data)
     .digest('base64url');
   return `${data}.${sig}`;
 }
 
-function verifySessionToken(token: string | undefined | null): SessionPayload | null {
+function verifySessionToken(
+  token: string | undefined | null,
+  secret: string,
+): SessionPayload | null {
   if (!token || typeof token !== 'string') return null;
   const parts = token.split('.');
   if (parts.length !== 2) return null;
   const [data, sig] = parts;
   const expected = crypto
-    .createHmac('sha256', SESSION_SECRET)
+    .createHmac('sha256', secret)
     .update(data)
     .digest('base64url');
   const a = Buffer.from(sig);
@@ -277,16 +410,37 @@ function verifySessionToken(token: string | undefined | null): SessionPayload | 
   }
 }
 
-function loadState(): PersistedState {
+interface ResolvedFreenameData {
+  domain: string;
+  exists: boolean;
+  status: 'resolved' | 'not_found' | 'unreadable' | 'unreachable';
+  network?: string;
+  tokenId?: string;
+  tld?: string;
+  sld?: string;
+  records: { key: string; type: string; value: string }[];
+  ownerAddresses: string[];
+  gatewayUrl: string;
+  source: 'freename_api' | 'fallback';
+}
+
+function loadStateFromDisk(dbFile: string, logger: ServerLogger): PersistedState {
   try {
-    if (fs.existsSync(DB_FILE)) {
-      const raw = fs.readFileSync(DB_FILE, 'utf8');
+    if (fs.existsSync(dbFile)) {
+      const raw = fs.readFileSync(dbFile, 'utf8');
       const parsed = JSON.parse(raw) as Partial<PersistedState>;
-      // Filter leaderboard strictly to verified .virtualsociety domain owners
       const validBoard = Array.isArray(parsed.leaderboard)
-        ? parsed.leaderboard.filter(
-            (e) => e && e.domainVerified === true && typeof e.domain === 'string',
-          )
+        ? parsed.leaderboard
+            .filter(
+              (e) => e && e.domainVerified === true && typeof e.domain === 'string',
+            )
+            .sort(
+              (a, b) =>
+                b.bestScore - a.bestScore ||
+                b.domainMatchesPlayed - a.domainMatchesPlayed ||
+                b.totalDeliveries - a.totalDeliveries,
+            )
+            .slice(0, MAX_LEADERBOARD_ENTRIES)
         : [];
       return {
         walletProfiles:
@@ -298,7 +452,7 @@ function loadState(): PersistedState {
       };
     }
   } catch (err) {
-    console.warn('[VirtualSociety] Could not read persisted state:', err);
+    logger.error('[VirtualSociety][STORAGE] Could not read persisted state:', err);
   }
   return {
     walletProfiles: {},
@@ -320,376 +474,960 @@ function loadState(): PersistedState {
   };
 }
 
-let persistedState: PersistedState = loadState();
-let persistTimer: NodeJS.Timeout | null = null;
+export async function createAppServer(options: ServerOptions = {}) {
+  const logger: ServerLogger = options.logger ?? console;
+  const isProd = options.isProd ?? process.env.NODE_ENV === 'production';
+  const port = options.port ?? DEFAULT_PORT;
+  const dataDir = path.resolve(
+    options.dataDir ??
+      (process.env.DATA_DIR ? process.env.DATA_DIR : path.resolve(process.cwd(), 'data')),
+  );
+  const dbFile = path.resolve(dataDir, 'virtualsociety-state.json');
+  const distPath = path.resolve(options.distDir ?? path.resolve(process.cwd(), 'dist'));
+  const freenameApiBase = (options.freenameApiBase ?? DEFAULT_FREENAME_API_BASE).replace(
+    /\/+$/,
+    '',
+  );
+  const freenameTimeoutMs = options.freenameTimeoutMs ?? 5500;
+  const reconnectGraceMs = options.reconnectGraceMs ?? DEFAULT_RECONNECT_GRACE_MS;
+  const minRunDurationMs = options.minRunDurationMs ?? DEFAULT_MIN_RUN_DURATION_MS;
 
-function scheduleSaveState() {
-  if (persistTimer) return;
-  persistTimer = setTimeout(() => {
-    persistTimer = null;
-    try {
-      if (!DB_FILE.startsWith(DATA_DIR + path.sep)) return;
-      fs.mkdirSync(DATA_DIR, { recursive: true });
-      const tmp = path.resolve(DATA_DIR, `state.${process.pid}.tmp`);
-      fs.writeFileSync(tmp, JSON.stringify(persistedState, null, 2), 'utf8');
-      fs.renameSync(tmp, DB_FILE);
-    } catch (err) {
-      console.warn('[VirtualSociety] Failed to persist state:', err);
-    }
-  }, 350);
-}
-
-function getOrCreateWalletProfile(checksumAddress: string): WalletProfile {
-  const key = checksumAddress.toLowerCase();
-  let profile = persistedState.walletProfiles[key];
-  if (!profile) {
-    profile = {
-      walletAddress: checksumAddress,
-      walletKey: key,
-      activeDomain: null,
-      activeName: null,
-      ownedDomains: [],
-      nameHistory: [],
-      accentColor: pickAccentColor(key),
-      updatedAt: Date.now(),
-    };
-    persistedState.walletProfiles[key] = profile;
+  const rawSecret = options.sessionSecret ?? process.env.SESSION_SECRET ?? '';
+  if (isProd && rawSecret.length < 32) {
+    const errMsg =
+      '[VirtualSociety][FATAL] SESSION_SECRET must be set and at least 32 characters long when NODE_ENV=production.';
+    logger.error(errMsg);
+    throw new Error(errMsg);
   }
-  return profile;
-}
+  let sessionSecret = rawSecret;
+  if (sessionSecret.length < 32) {
+    sessionSecret = crypto.randomBytes(32).toString('hex');
+    logger.warn(
+      '[VirtualSociety][AUTH] SESSION_SECRET is unset or < 32 characters; using an ephemeral signing secret for development. Sessions will invalidate on restart.',
+    );
+  }
 
-/**
- * Revokes a .virtualsociety domain from a wallet profile (e.g. if transferred on-chain),
- * closing its nameHistory entry and falling back to another owned domain or null.
- */
-function revokeDomainFromProfile(profile: WalletProfile, domain: string): boolean {
-  const beforeLen = profile.ownedDomains.length;
-  profile.ownedDomains = profile.ownedDomains.filter((d) => d.domain !== domain);
-  const wasRemoved = profile.ownedDomains.length !== beforeLen;
-  const wasActive = profile.activeDomain === domain;
-  if (!wasRemoved && !wasActive) return false;
+  let persistedState: PersistedState = loadStateFromDisk(dbFile, logger);
+  let persistTimer: NodeJS.Timeout | null = null;
+  let storageStatus: StorageStatus = 'ok';
+  let storageErrorLogged = false;
 
-  if (wasActive) {
-    const now = Date.now();
-    for (let i = profile.nameHistory.length - 1; i >= 0; i--) {
-      if (profile.nameHistory[i].switchedOutAt === null) {
-        profile.nameHistory[i].switchedOutAt = now;
-        break;
+  function persistStateNow(): boolean {
+    if (persistTimer) {
+      clearTimeout(persistTimer);
+      persistTimer = null;
+    }
+    try {
+      if (!dbFile.startsWith(dataDir + path.sep)) {
+        throw new Error(`State file path ${dbFile} escaped DATA_DIR ${dataDir}`);
+      }
+      fs.mkdirSync(dataDir, { recursive: true });
+      const tmp = path.resolve(dataDir, `state.${process.pid}.${Date.now()}.tmp`);
+      fs.writeFileSync(tmp, JSON.stringify(persistedState, null, 2), 'utf8');
+      fs.renameSync(tmp, dbFile);
+      storageStatus = 'ok';
+      storageErrorLogged = false;
+      return true;
+    } catch (err) {
+      storageStatus = 'read-only';
+      if (!storageErrorLogged) {
+        storageErrorLogged = true;
+        logger.error(
+          '[VirtualSociety][STORAGE] Failed to persist state to disk; operating in read-only in-memory mode:',
+          err,
+        );
+      }
+      return false;
+    }
+  }
+
+  function scheduleSaveState() {
+    if (persistTimer) return;
+    persistTimer = setTimeout(() => {
+      persistTimer = null;
+      persistStateNow();
+    }, 200);
+    persistTimer.unref();
+  }
+
+  // Probe storage writability immediately at startup so read-only filesystems fail loudly on boot
+  try {
+    if (!dbFile.startsWith(dataDir + path.sep)) {
+      throw new Error(`State file path ${dbFile} escaped DATA_DIR ${dataDir}`);
+    }
+    fs.mkdirSync(dataDir, { recursive: true });
+    const probe = path.resolve(dataDir, `.probe.${process.pid}.${Date.now()}`);
+    fs.writeFileSync(probe, 'ok', 'utf8');
+    fs.unlinkSync(probe);
+    storageStatus = 'ok';
+  } catch (err) {
+    storageStatus = 'read-only';
+    if (!storageErrorLogged) {
+      storageErrorLogged = true;
+      logger.error(
+        '[VirtualSociety][STORAGE] Storage directory is not writable at boot; operating in read-only mode:',
+        err,
+      );
+    }
+  }
+
+  function getOrCreateWalletProfile(checksumAddress: string): WalletProfile {
+    const key = checksumAddress.toLowerCase();
+    let profile = persistedState.walletProfiles[key];
+    if (!profile) {
+      profile = {
+        walletAddress: checksumAddress,
+        walletKey: key,
+        activeDomain: null,
+        activeName: null,
+        ownedDomains: [],
+        nameHistory: [],
+        accentColor: pickAccentColor(key),
+        updatedAt: Date.now(),
+      };
+      persistedState.walletProfiles[key] = profile;
+    }
+    return profile;
+  }
+
+  function revokeDomainFromProfile(profile: WalletProfile, domain: string): boolean {
+    const beforeLen = profile.ownedDomains.length;
+    profile.ownedDomains = profile.ownedDomains.filter((d) => d.domain !== domain);
+    const wasRemoved = profile.ownedDomains.length !== beforeLen;
+    const wasActive = profile.activeDomain === domain;
+    if (!wasRemoved && !wasActive) return false;
+
+    if (wasActive) {
+      const now = Date.now();
+      for (let i = profile.nameHistory.length - 1; i >= 0; i--) {
+        if (profile.nameHistory[i].switchedOutAt === null) {
+          profile.nameHistory[i].switchedOutAt = now;
+          break;
+        }
+      }
+      const fallback = profile.ownedDomains[0] ?? null;
+      if (fallback) {
+        profile.activeDomain = fallback.domain;
+        profile.activeName = fallback.name;
+        profile.accentColor = pickAccentColor(fallback.domain);
+        profile.nameHistory.push({
+          name: fallback.name,
+          domain: fallback.domain,
+          assignedAt: now,
+          switchedOutAt: null,
+          network: fallback.network,
+        });
+      } else {
+        profile.activeDomain = null;
+        profile.activeName = null;
+        profile.accentColor = pickAccentColor(profile.walletKey);
       }
     }
-    const fallback = profile.ownedDomains[0] ?? null;
-    if (fallback) {
-      profile.activeDomain = fallback.domain;
-      profile.activeName = fallback.name;
-      profile.accentColor = pickAccentColor(fallback.domain);
+
+    profile.updatedAt = Date.now();
+    persistStateNow();
+    return true;
+  }
+
+  function revokeDomainFromOtherWallets(
+    domain: string,
+    ownerWalletKey: string,
+  ): WalletProfile[] {
+    const affected: WalletProfile[] = [];
+    for (const [k, otherProfile] of Object.entries(persistedState.walletProfiles)) {
+      if (k === ownerWalletKey) continue;
+      if (revokeDomainFromProfile(otherProfile, domain)) {
+        affected.push(otherProfile);
+      }
+    }
+    return affected;
+  }
+
+  function attachAndActivateDomain(
+    profile: WalletProfile,
+    domainInfo: OwnedDomainInfo,
+    activate: boolean = true,
+  ): { changed: boolean; previousName: string | null; revokedProfiles: WalletProfile[] } {
+    const revokedProfiles = revokeDomainFromOtherWallets(
+      domainInfo.domain,
+      profile.walletKey,
+    );
+
+    const existingIdx = profile.ownedDomains.findIndex(
+      (d) => d.domain === domainInfo.domain,
+    );
+    if (existingIdx >= 0) {
+      profile.ownedDomains[existingIdx] = {
+        ...profile.ownedDomains[existingIdx],
+        network: domainInfo.network,
+        tokenId: domainInfo.tokenId ?? profile.ownedDomains[existingIdx].tokenId,
+        verifiedAt: domainInfo.verifiedAt,
+      };
+    } else {
+      profile.ownedDomains.push(domainInfo);
+    }
+
+    let changed = false;
+    const previousName = profile.activeName;
+
+    if (activate && profile.activeDomain !== domainInfo.domain) {
+      const now = Date.now();
+      for (let i = profile.nameHistory.length - 1; i >= 0; i--) {
+        if (profile.nameHistory[i].switchedOutAt === null) {
+          profile.nameHistory[i].switchedOutAt = now;
+          break;
+        }
+      }
+      profile.activeDomain = domainInfo.domain;
+      profile.activeName = domainInfo.name;
+      profile.accentColor = pickAccentColor(domainInfo.domain);
       profile.nameHistory.push({
-        name: fallback.name,
-        domain: fallback.domain,
+        name: domainInfo.name,
+        domain: domainInfo.domain,
         assignedAt: now,
         switchedOutAt: null,
-        network: fallback.network,
+        network: domainInfo.network,
       });
-    } else {
-      profile.activeDomain = null;
-      profile.activeName = null;
-      profile.accentColor = pickAccentColor(profile.walletKey);
+      changed = true;
     }
+
+    profile.updatedAt = Date.now();
+    persistStateNow();
+    return { changed, previousName, revokedProfiles };
   }
 
-  profile.updatedAt = Date.now();
-  scheduleSaveState();
-  return true;
-}
+  function buildIdentityFromProfile(profile: WalletProfile): {
+    payload: SessionPayload;
+    identity: Record<string, unknown>;
+  } {
+    const activeOwned = profile.activeDomain
+      ? profile.ownedDomains.find((d) => d.domain === profile.activeDomain) ?? null
+      : null;
+    const domainVerified = Boolean(activeOwned);
+    const displayName =
+      domainVerified && activeOwned
+        ? activeOwned.name
+        : shortenWallet(profile.walletAddress) ?? profile.walletAddress.slice(0, 10);
 
-/**
- * Ensures a single .virtualsociety domain cannot be simultaneously held by two wallets
- * if transferred on-chain. Returns any affected other wallet profiles.
- */
-function revokeDomainFromOtherWallets(
-  domain: string,
-  ownerWalletKey: string,
-): WalletProfile[] {
-  const affected: WalletProfile[] = [];
-  for (const [k, otherProfile] of Object.entries(persistedState.walletProfiles)) {
-    if (k === ownerWalletKey) continue;
-    if (revokeDomainFromProfile(otherProfile, domain)) {
-      affected.push(otherProfile);
-    }
-  }
-  return affected;
-}
-
-/**
- * Attaches a verified .virtualsociety domain to a wallet profile and optionally makes it active,
- * appending an immutable entry to the wallet's public nameHistory whenever the active name changes.
- */
-function attachAndActivateDomain(
-  profile: WalletProfile,
-  domainInfo: OwnedDomainInfo,
-  activate: boolean = true,
-): { changed: boolean; previousName: string | null; revokedProfiles: WalletProfile[] } {
-  // Revoke from any prior wallet that previously owned this domain before transfer
-  const revokedProfiles = revokeDomainFromOtherWallets(
-    domainInfo.domain,
-    profile.walletKey,
-  );
-
-  const existingIdx = profile.ownedDomains.findIndex(
-    (d) => d.domain === domainInfo.domain,
-  );
-  if (existingIdx >= 0) {
-    profile.ownedDomains[existingIdx] = {
-      ...profile.ownedDomains[existingIdx],
-      network: domainInfo.network,
-      tokenId: domainInfo.tokenId ?? profile.ownedDomains[existingIdx].tokenId,
-      verifiedAt: domainInfo.verifiedAt,
+    const payload: SessionPayload = {
+      id: `wallet:${profile.walletKey}`,
+      displayName,
+      walletAddress: profile.walletAddress,
+      domain: activeOwned ? activeOwned.domain : null,
+      domainVerified,
+      domainNetwork: activeOwned ? activeOwned.network : null,
+      domainTokenId: activeOwned ? activeOwned.tokenId ?? null : null,
+      authKind: domainVerified ? 'verified_domain' : 'wallet',
+      accentColor: profile.accentColor,
+      scoreMultiplier: domainVerified ? 1.25 : 1.0,
+      exp: Date.now() + 24 * 60 * 60 * 1000,
     };
-  } else {
-    profile.ownedDomains.push(domainInfo);
+
+    const token = signSessionToken(payload, sessionSecret);
+    return {
+      payload,
+      identity: {
+        ...payload,
+        ownedDomains: profile.ownedDomains,
+        nameHistory: profile.nameHistory,
+        token,
+      },
+    };
   }
 
-  let changed = false;
-  const previousName = profile.activeName;
+  const pendingNonces = new Map<
+    string,
+    { nonce: string; message: string; domain: string | null; expiresAt: number }
+  >();
 
-  if (activate && profile.activeDomain !== domainInfo.domain) {
+  function pruneNonces() {
     const now = Date.now();
-    // Close out the currently active history record
-    for (let i = profile.nameHistory.length - 1; i >= 0; i--) {
-      if (profile.nameHistory[i].switchedOutAt === null) {
-        profile.nameHistory[i].switchedOutAt = now;
-        break;
+    for (const [k, v] of pendingNonces.entries()) {
+      if (now > v.expiresAt) pendingNonces.delete(k);
+    }
+    if (pendingNonces.size > 5000) {
+      const overflow = pendingNonces.size - 4000;
+      let removed = 0;
+      for (const k of pendingNonces.keys()) {
+        pendingNonces.delete(k);
+        removed += 1;
+        if (removed >= overflow) break;
       }
     }
-    profile.activeDomain = domainInfo.domain;
-    profile.activeName = domainInfo.name;
-    profile.accentColor = pickAccentColor(domainInfo.domain);
-    profile.nameHistory.push({
-      name: domainInfo.name,
-      domain: domainInfo.domain,
-      assignedAt: now,
-      switchedOutAt: null,
-      network: domainInfo.network,
-    });
-    changed = true;
   }
 
-  profile.updatedAt = Date.now();
-  scheduleSaveState();
-  return { changed, previousName, revokedProfiles };
-}
+  const resolutionCache = new Map<
+    string,
+    { expiresAt: number; result: ResolvedFreenameData }
+  >();
 
-function buildIdentityFromProfile(profile: WalletProfile): {
-  payload: SessionPayload;
-  identity: Record<string, unknown>;
-} {
-  const activeOwned = profile.activeDomain
-    ? profile.ownedDomains.find((d) => d.domain === profile.activeDomain) ?? null
-    : null;
-  const domainVerified = Boolean(activeOwned);
-  const displayName =
-    domainVerified && activeOwned
-      ? activeOwned.name
-      : shortenWallet(profile.walletAddress) ?? profile.walletAddress.slice(0, 10);
-
-  const payload: SessionPayload = {
-    id: `wallet:${profile.walletKey}`,
-    displayName,
-    walletAddress: profile.walletAddress,
-    domain: activeOwned ? activeOwned.domain : null,
-    domainVerified,
-    domainNetwork: activeOwned ? activeOwned.network : null,
-    domainTokenId: activeOwned ? activeOwned.tokenId ?? null : null,
-    authKind: domainVerified ? 'verified_domain' : 'wallet',
-    accentColor: profile.accentColor,
-    scoreMultiplier: domainVerified ? 1.25 : 1.0,
-    exp: Date.now() + 24 * 60 * 60 * 1000,
-  };
-
-  const token = signSessionToken(payload);
-  return {
-    payload,
-    identity: {
-      ...payload,
-      ownedDomains: profile.ownedDomains,
-      nameHistory: profile.nameHistory,
-      token,
-    },
-  };
-}
-
-// Nonce store for EIP-191 cryptographic wallet sign-in challenges
-const pendingNonces = new Map<
-  string,
-  { nonce: string; message: string; domain: string | null; expiresAt: number }
->();
-
-function pruneNonces() {
-  const now = Date.now();
-  for (const [k, v] of pendingNonces.entries()) {
-    if (now > v.expiresAt) pendingNonces.delete(k);
-  }
-  if (pendingNonces.size > 5000) {
-    const overflow = pendingNonces.size - 4000;
-    let removed = 0;
-    for (const k of pendingNonces.keys()) {
-      pendingNonces.delete(k);
-      removed += 1;
-      if (removed >= overflow) break;
-    }
-  }
-}
-
-// Freename Global Resolution API lookup (cached 2 minutes per domain, size-capped)
-const resolutionCache = new Map<
-  string,
-  { expiresAt: number; result: ResolvedFreenameData }
->();
-
-function setResolutionCache(
-  domain: string,
-  result: ResolvedFreenameData,
-  ttlMs: number,
-) {
-  if (resolutionCache.size > 2000) {
-    const now = Date.now();
-    for (const [k, v] of resolutionCache.entries()) {
-      if (now > v.expiresAt) resolutionCache.delete(k);
-    }
+  function setResolutionCache(
+    domain: string,
+    result: ResolvedFreenameData,
+    ttlMs: number,
+  ) {
     if (resolutionCache.size > 2000) {
-      resolutionCache.clear();
+      const now = Date.now();
+      for (const [k, v] of resolutionCache.entries()) {
+        if (now > v.expiresAt) resolutionCache.delete(k);
+      }
+      if (resolutionCache.size > 2000) {
+        resolutionCache.clear();
+      }
     }
-  }
-  resolutionCache.set(domain, {
-    expiresAt: Date.now() + ttlMs,
-    result,
-  });
-}
-
-interface ResolvedFreenameData {
-  domain: string;
-  exists: boolean;
-  network?: string;
-  tokenId?: string;
-  tld?: string;
-  sld?: string;
-  records: { key: string; type: string; value: string }[];
-  ownerAddresses: string[];
-  gatewayUrl: string;
-  source: 'freename_api' | 'fallback';
-}
-
-async function resolveFreenameDomain(domain: string): Promise<ResolvedFreenameData> {
-  const cached = resolutionCache.get(domain);
-  if (cached && Date.now() < cached.expiresAt) {
-    return cached.result;
+    resolutionCache.set(domain, {
+      expiresAt: Date.now() + ttlMs,
+      result,
+    });
   }
 
-  const sld = extractAssignedDomainName(domain);
-  const gatewayUrl = `https://${sld}.virtualsociety.top`;
-  const headers: Record<string, string> = {
-    Accept: 'application/json',
-    'User-Agent': 'VirtualSociety-Web3-Arena/1.0',
-  };
-  if (process.env.FREENAME_API_KEY) {
-    headers['x-api-key'] = process.env.FREENAME_API_KEY;
-  }
+  const polygonScanCache = new Map<
+    string,
+    { expiresAt: number; domains: DiscoveredPolygonDomain[] }
+  >();
 
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5500);
-    const resp = await fetch(
-      `${FREENAME_API_BASE}/api/v1/resolver/resolve/${encodeURIComponent(domain)}`,
-      { headers, signal: controller.signal },
-    );
-    clearTimeout(timer);
+  function createDefaultPolygonVerifier(): PolygonCollectionVerifier | null {
+    if (options.polygonVerifier === null || options.polygonRpcUrls === null) {
+      return null;
+    }
+    if (options.polygonVerifier) {
+      return options.polygonVerifier;
+    }
 
-    if (resp.ok) {
-      const json = (await resp.json()) as {
-        data?: {
-          host?: string;
-          network?: string;
-          tld?: string;
-          sld?: string;
-          tokenId?: string;
-          owner?: string;
-          ownerAddress?: string;
-          records?: { key?: string; type?: string; value?: string }[];
+    const envRpc = process.env.POLYGON_RPC_URL?.trim();
+    const rpcUrls =
+      options.polygonRpcUrls && options.polygonRpcUrls.length > 0
+        ? options.polygonRpcUrls
+        : envRpc
+          ? [envRpc, ...DEFAULT_POLYGON_RPC_URLS]
+          : DEFAULT_POLYGON_RPC_URLS;
+
+    const erc721Abi = [
+      'function balanceOf(address owner) view returns (uint256)',
+      'function tokenOfOwnerByIndex(address owner, uint256 index) view returns (uint256)',
+      'function ownerOf(uint256 tokenId) view returns (address)',
+      'function tokenURI(uint256 tokenId) view returns (string)',
+    ];
+
+    const POLYGON_RPC_BUDGET_MS = 3000;
+    const POLYGON_DISCOVERY_BUDGET_MS = 18_000;
+    const providerCache = new Map<string, ethers.JsonRpcProvider>();
+    const tokenMetadataCache = new Map<
+      string,
+      { name?: string; itemType?: string; tld?: string }
+    >();
+    const tokenOwnerCache = new Map<
+      string,
+      { expiresAt: number; result: TokenOwnerCheckResult }
+    >();
+
+    function getProvider(rpcUrl: string): ethers.JsonRpcProvider {
+      let provider = providerCache.get(rpcUrl);
+      if (!provider) {
+        const fetchReq = new ethers.FetchRequest(rpcUrl);
+        fetchReq.timeout = 5000;
+        provider = new ethers.JsonRpcProvider(fetchReq, 137, {
+          staticNetwork: true,
+        });
+        providerCache.set(rpcUrl, provider);
+      }
+      return provider;
+    }
+
+    async function withRpcContractParallel<T>(
+      fn: (contract: ethers.Contract) => Promise<T>,
+    ): Promise<T> {
+      if (rpcUrls.length === 0) {
+        throw new Error('Polygon RPC unavailable');
+      }
+
+      return await new Promise<T>((resolve, reject) => {
+        let settled = false;
+        let remaining = rpcUrls.length;
+        let lastErr: unknown = null;
+
+        const finishResolve = (val: T) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(budgetTimer);
+          resolve(val);
         };
-      };
-      const data = json?.data;
-      if (data && (data.tokenId || data.host || (data.records && data.records.length > 0))) {
-        const records = Array.isArray(data.records)
-          ? data.records
-              .filter((r) => r && typeof r.value === 'string')
-              .map((r) => ({
-                key: String(r.key ?? r.type ?? 'record'),
-                type: String(r.type ?? 'UNKNOWN'),
-                value: String(r.value),
-              }))
-          : [];
 
-        const ownerSet = new Set<string>();
-        if (typeof data.owner === 'string' && ethers.isAddress(data.owner)) {
-          ownerSet.add(data.owner.toLowerCase());
+        const finishReject = (err: unknown) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(budgetTimer);
+          reject(err);
+        };
+
+        const budgetTimer = setTimeout(() => {
+          finishReject(lastErr ?? new Error('Polygon RPC timeout'));
+        }, POLYGON_RPC_BUDGET_MS);
+        budgetTimer.unref?.();
+
+        for (const rpcUrl of rpcUrls) {
+          let callPromise: Promise<T>;
+          try {
+            const contract = new ethers.Contract(
+              FREENAME_POLYGON_CONTRACT,
+              erc721Abi,
+              getProvider(rpcUrl),
+            );
+            callPromise = fn(contract);
+          } catch (syncErr) {
+            callPromise = Promise.reject(syncErr);
+          }
+
+          callPromise.then(
+            (val) => {
+              finishResolve(val);
+            },
+            (err) => {
+              if (settled) return;
+              lastErr = err;
+              // If ERC-721 contract reverted (e.g. non-existent tokenId), fail fast
+              if (
+                err &&
+                typeof err === 'object' &&
+                'code' in err &&
+                (err as { code?: string }).code === 'CALL_EXCEPTION'
+              ) {
+                finishReject(err);
+                return;
+              }
+              remaining -= 1;
+              if (remaining <= 0) {
+                finishReject(lastErr ?? new Error('Polygon RPC unavailable'));
+              }
+            },
+          );
         }
-        if (typeof data.ownerAddress === 'string' && ethers.isAddress(data.ownerAddress)) {
-          ownerSet.add(data.ownerAddress.toLowerCase());
+      });
+    }
+
+    async function withRpcContractSequential<T>(
+      fn: (contract: ethers.Contract) => Promise<T>,
+    ): Promise<T> {
+      if (rpcUrls.length === 0) {
+        throw new Error('Polygon RPC unavailable');
+      }
+
+      const deadline = Date.now() + POLYGON_DISCOVERY_BUDGET_MS;
+      let lastErr: unknown = null;
+
+      for (const rpcUrl of rpcUrls) {
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) {
+          break;
         }
-        for (const rec of records) {
-          if (ethers.isAddress(rec.value)) {
-            ownerSet.add(rec.value.toLowerCase());
+        let timer: NodeJS.Timeout | null = null;
+        try {
+          const contract = new ethers.Contract(
+            FREENAME_POLYGON_CONTRACT,
+            erc721Abi,
+            getProvider(rpcUrl),
+          );
+          return await Promise.race([
+            fn(contract),
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(() => {
+                reject(new Error('Polygon discovery RPC timeout'));
+              }, remainingMs);
+              timer.unref?.();
+            }),
+          ]);
+        } catch (err) {
+          lastErr = err;
+          if (
+            err &&
+            typeof err === 'object' &&
+            'code' in err &&
+            (err as { code?: string }).code === 'CALL_EXCEPTION'
+          ) {
+            throw err;
+          }
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      }
+      throw lastErr ?? new Error('Polygon RPC unavailable');
+    }
+
+    async function fetchFreenameMetadata(
+      tokenUri: string,
+      tokenId: string,
+    ): Promise<{ name?: string; itemType?: string; tld?: string } | null> {
+      const cached = tokenMetadataCache.get(tokenId);
+      if (cached) {
+        return cached;
+      }
+
+      // Strictly validate URI origin to avoid SSRF on arbitrary off-chain URIs
+      let targetUrl = `${DEFAULT_FREENAME_METADATA_BASE}/metadata/${encodeURIComponent(tokenId)}`;
+      try {
+        const parsed = new URL(tokenUri);
+        if (
+          parsed.protocol === 'https:' &&
+          parsed.hostname === 'metadata.freename.io'
+        ) {
+          targetUrl = parsed.toString();
+        }
+      } catch {
+        // Fallback to canonical metadata.freename.io endpoint
+      }
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 3500);
+      try {
+        const resp = await fetch(targetUrl, {
+          headers: { Accept: 'application/json' },
+          signal: controller.signal,
+        });
+        if (!resp.ok) return null;
+        const json = (await resp.json()) as {
+          name?: string;
+          asciiName?: string;
+          itemType?: string;
+          attributes?: { tld?: string; type?: string };
+        } | null;
+        if (!json) return null;
+        const meta = {
+          name:
+            typeof json.name === 'string'
+              ? json.name
+              : typeof json.asciiName === 'string'
+                ? json.asciiName
+                : undefined,
+          itemType:
+            typeof json.itemType === 'string'
+              ? json.itemType
+              : typeof json.attributes?.type === 'string'
+                ? json.attributes.type
+                : undefined,
+          tld:
+            typeof json.attributes?.tld === 'string'
+              ? json.attributes.tld
+              : undefined,
+        };
+        if (tokenMetadataCache.size >= 5000) {
+          const oldest = tokenMetadataCache.keys().next().value;
+          if (oldest !== undefined) tokenMetadataCache.delete(oldest);
+        }
+        tokenMetadataCache.set(tokenId, meta);
+        return meta;
+      } catch {
+        return null;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    function setTokenOwnerCache(
+      cacheKey: string,
+      result: TokenOwnerCheckResult,
+      ttlMs: number,
+    ) {
+      if (tokenOwnerCache.size >= 5000) {
+        const now = Date.now();
+        for (const [k, v] of tokenOwnerCache.entries()) {
+          if (now >= v.expiresAt) tokenOwnerCache.delete(k);
+        }
+        if (tokenOwnerCache.size >= 5000) {
+          const oldest = tokenOwnerCache.keys().next().value;
+          if (oldest !== undefined) tokenOwnerCache.delete(oldest);
+        }
+      }
+      tokenOwnerCache.set(cacheKey, {
+        expiresAt: Date.now() + ttlMs,
+        result,
+      });
+    }
+
+    return {
+      async verifyTokenOwner(
+        tokenId: string,
+        opts?: { bypassCache?: boolean },
+      ): Promise<TokenOwnerCheckResult> {
+        let parsedId: bigint;
+        try {
+          parsedId = BigInt(tokenId);
+        } catch {
+          return { status: 'not_found' };
+        }
+        const cacheKey = parsedId.toString();
+        if (!opts?.bypassCache) {
+          const cached = tokenOwnerCache.get(cacheKey);
+          if (cached && Date.now() < cached.expiresAt) {
+            return cached.result;
+          }
+        }
+        try {
+          const owner = (await withRpcContractParallel((c) =>
+            c.ownerOf(parsedId),
+          )) as string;
+          if (typeof owner === 'string' && ethers.isAddress(owner)) {
+            const result: TokenOwnerCheckResult = {
+              status: 'ok',
+              owner: owner.toLowerCase(),
+            };
+            setTokenOwnerCache(cacheKey, result, 60_000);
+            return result;
+          }
+          const notFoundResult: TokenOwnerCheckResult = { status: 'not_found' };
+          setTokenOwnerCache(cacheKey, notFoundResult, 10_000);
+          return notFoundResult;
+        } catch (err) {
+          if (
+            err &&
+            typeof err === 'object' &&
+            'code' in err &&
+            (err as { code?: string }).code === 'CALL_EXCEPTION'
+          ) {
+            const notFoundResult: TokenOwnerCheckResult = { status: 'not_found' };
+            setTokenOwnerCache(cacheKey, notFoundResult, 10_000);
+            return notFoundResult;
+          }
+          const unavailableResult: TokenOwnerCheckResult = {
+            status: 'unavailable',
+          };
+          setTokenOwnerCache(cacheKey, unavailableResult, 10_000);
+          return unavailableResult;
+        }
+      },
+
+      async discoverOwnedDomains(
+        walletAddress: string,
+        opts?: { bypassCache?: boolean },
+      ) {
+        const key = walletAddress.toLowerCase();
+        if (!opts?.bypassCache) {
+          const cached = polygonScanCache.get(key);
+          if (cached && Date.now() < cached.expiresAt) {
+            return { status: 'ok' as const, domains: cached.domains };
           }
         }
 
-        const result: ResolvedFreenameData = {
-          domain,
-          exists: true,
-          network: data.network ?? 'POLYGON',
-          tokenId: data.tokenId ?? undefined,
-          tld: data.tld ?? TLD,
-          sld: data.sld ?? sld,
-          records,
-          ownerAddresses: Array.from(ownerSet),
-          gatewayUrl,
-          source: 'freename_api',
-        };
-        setResolutionCache(domain, result, 120_000);
-        return result;
+        try {
+          const domains = await withRpcContractSequential(async (contract) => {
+            const rawBalance = (await contract.balanceOf(walletAddress)) as bigint;
+            const total = Number(rawBalance);
+            if (!Number.isFinite(total) || total <= 0) {
+              return [] as DiscoveredPolygonDomain[];
+            }
+
+            const scanLimit = Math.min(total, 50);
+            const found: DiscoveredPolygonDomain[] = [];
+            const batchSize = 4;
+
+            for (let start = 0; start < scanLimit; start += batchSize) {
+              const indices = Array.from(
+                { length: Math.min(batchSize, scanLimit - start) },
+                (_, idx) => start + idx,
+              );
+              const tokenIdResults = await Promise.allSettled(
+                indices.map((i) =>
+                  contract.tokenOfOwnerByIndex(walletAddress, i) as Promise<bigint>,
+                ),
+              );
+              const tokenIds: bigint[] = [];
+              for (const r of tokenIdResults) {
+                if (r.status === 'fulfilled') {
+                  tokenIds.push(r.value);
+                }
+              }
+              if (tokenIds.length === 0) continue;
+
+              const entryResults = await Promise.allSettled(
+                tokenIds.map(async (tid) => {
+                  const tidStr = tid.toString();
+                  let uri = '';
+                  if (!tokenMetadataCache.has(tidStr)) {
+                    try {
+                      uri = (await contract.tokenURI(tid)) as string;
+                    } catch {
+                      uri = '';
+                    }
+                  }
+                  const meta = await fetchFreenameMetadata(uri, tidStr);
+                  if (!meta || !meta.name) return null;
+                  if (meta.itemType && meta.itemType !== 'SECOND_LEVEL_DOMAIN') {
+                    return null;
+                  }
+                  const normalized = normalizeVirtualSocietyDomain(meta.name);
+                  if (!normalized) return null;
+                  if (meta.tld && meta.tld.toLowerCase() !== TLD) return null;
+                  const sld = extractAssignedDomainName(normalized);
+                  return {
+                    domain: normalized,
+                    name: sld,
+                    tokenId: tidStr,
+                    network: 'POLYGON' as const,
+                    gatewayUrl: `https://${sld}.virtualsociety.top`,
+                  };
+                }),
+              );
+              for (const r of entryResults) {
+                if (r.status === 'fulfilled' && r.value && !found.some((x) => x.domain === r.value!.domain)) {
+                  found.push(r.value);
+                }
+              }
+            }
+            return found;
+          });
+
+          if (polygonScanCache.size >= 2000) {
+            const oldest = polygonScanCache.keys().next().value;
+            if (oldest !== undefined) polygonScanCache.delete(oldest);
+          }
+          polygonScanCache.set(key, {
+            expiresAt: Date.now() + 25_000,
+            domains,
+          });
+          return { status: 'ok' as const, domains };
+        } catch {
+          return { status: 'unavailable' as const, domains: [] };
+        }
+      },
+    };
+  }
+
+  const polygonVerifier = createDefaultPolygonVerifier();
+
+  async function resolveFreenameDomain(
+    domain: string,
+    opts?: { bypassCache?: boolean },
+  ): Promise<ResolvedFreenameData> {
+    if (!opts?.bypassCache) {
+      const cached = resolutionCache.get(domain);
+      if (cached && Date.now() < cached.expiresAt) {
+        return cached.result;
       }
     }
 
-    const notFoundResult: ResolvedFreenameData = {
-      domain,
-      exists: false,
-      tld: TLD,
-      sld,
-      records: [],
-      ownerAddresses: [],
-      gatewayUrl,
-      source: resp.status === 404 || resp.ok ? 'freename_api' : 'fallback',
+    const sld = extractAssignedDomainName(domain);
+    const gatewayUrl = `https://${sld}.virtualsociety.top`;
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      'User-Agent': 'VirtualSociety-Web3-Arena/1.0',
     };
-    setResolutionCache(domain, notFoundResult, 30_000);
-    return notFoundResult;
-  } catch {
-    return {
-      domain,
-      exists: false,
-      tld: TLD,
-      sld,
-      records: [],
-      ownerAddresses: [],
-      gatewayUrl,
-      source: 'fallback',
-    };
-  }
-}
+    if (process.env.FREENAME_API_KEY) {
+      headers['x-api-key'] = process.env.FREENAME_API_KEY;
+    }
 
-async function startServer() {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), freenameTimeoutMs);
+    try {
+      const resp = await fetch(
+        `${freenameApiBase}/api/v1/resolver/resolve/${encodeURIComponent(domain)}`,
+        { headers, signal: controller.signal },
+      );
+
+      if (resp.ok) {
+        interface FreenameRecord {
+          key?: string;
+          type?: string;
+          value?: string;
+        }
+        interface FreenamePayload {
+          data?: {
+            host?: string;
+            network?: string;
+            tld?: string;
+            sld?: string;
+            tokenId?: string;
+            owner?: string;
+            ownerAddress?: string;
+            records?: FreenameRecord[];
+          };
+        }
+        let json: FreenamePayload | null = null;
+        try {
+          json = (await resp.json()) as FreenamePayload | null;
+        } catch {
+          json = null;
+        }
+
+        const data = json?.data;
+        if (data && (data.tokenId || data.host || (Array.isArray(data.records) && data.records.length > 0))) {
+          const records = Array.isArray(data.records)
+            ? data.records
+                .filter((r: FreenameRecord): r is FreenameRecord & { value: string } => Boolean(r && typeof r.value === 'string'))
+                .map((r) => ({
+                  key: String(r.key ?? r.type ?? 'record'),
+                  type: String(r.type ?? 'UNKNOWN'),
+                  value: String(r.value),
+                }))
+            : [];
+
+          const ownerSet = new Set<string>();
+          if (typeof data.owner === 'string' && ethers.isAddress(data.owner)) {
+            ownerSet.add(data.owner.toLowerCase());
+          }
+          if (typeof data.ownerAddress === 'string' && ethers.isAddress(data.ownerAddress)) {
+            ownerSet.add(data.ownerAddress.toLowerCase());
+          }
+          for (const rec of records) {
+            if (ethers.isAddress(rec.value)) {
+              ownerSet.add(rec.value.toLowerCase());
+            }
+          }
+
+          const networkUpper = (data.network ?? 'POLYGON').toUpperCase();
+          const tokenId = data.tokenId ? String(data.tokenId) : undefined;
+
+          // Authoritatively verify Polygon ERC-721 ownerOf(tokenId) against 0x465ea4967479a96d4490d575b5a6cc2b4a4bee65
+          if (polygonVerifier && networkUpper === 'POLYGON' && tokenId) {
+            const onChain = await polygonVerifier.verifyTokenOwner(tokenId, {
+              bypassCache: opts?.bypassCache,
+            });
+            if (onChain.status === 'ok') {
+              ownerSet.clear();
+              ownerSet.add(onChain.owner);
+            } else if (onChain.status === 'not_found') {
+              const notFoundResult: ResolvedFreenameData = {
+                domain,
+                exists: false,
+                status: 'not_found',
+                tld: TLD,
+                sld,
+                records: [],
+                ownerAddresses: [],
+                gatewayUrl,
+                source: 'freename_api',
+              };
+              setResolutionCache(domain, notFoundResult, 30_000);
+              return notFoundResult;
+            }
+          }
+
+          const result: ResolvedFreenameData = {
+            domain,
+            exists: true,
+            status: 'resolved',
+            network: networkUpper,
+            tokenId,
+            tld: data.tld ?? TLD,
+            sld: data.sld ?? sld,
+            records,
+            ownerAddresses: Array.from(ownerSet),
+            gatewayUrl,
+            source: 'freename_api',
+          };
+          setResolutionCache(domain, result, 120_000);
+          return result;
+        }
+
+        // HTTP 200 without expected Freename resolver fields is unreadable, NOT confirmed unregistered!
+        const unreadableResult: ResolvedFreenameData = {
+          domain,
+          exists: false,
+          status: 'unreadable',
+          tld: TLD,
+          sld,
+          records: [],
+          ownerAddresses: [],
+          gatewayUrl,
+          source: 'fallback',
+        };
+        setResolutionCache(domain, unreadableResult, 12_000);
+        return unreadableResult;
+      }
+
+      if (resp.status === 404) {
+        const notFoundResult: ResolvedFreenameData = {
+          domain,
+          exists: false,
+          status: 'not_found',
+          tld: TLD,
+          sld,
+          records: [],
+          ownerAddresses: [],
+          gatewayUrl,
+          source: 'freename_api',
+        };
+        setResolutionCache(domain, notFoundResult, 30_000);
+        return notFoundResult;
+      }
+
+      const unreachableResult: ResolvedFreenameData = {
+        domain,
+        exists: false,
+        status: 'unreachable',
+        tld: TLD,
+        sld,
+        records: [],
+        ownerAddresses: [],
+        gatewayUrl,
+        source: 'fallback',
+      };
+      setResolutionCache(domain, unreachableResult, 12_000);
+      return unreachableResult;
+    } catch {
+      const unreachableResult: ResolvedFreenameData = {
+        domain,
+        exists: false,
+        status: 'unreachable',
+        tld: TLD,
+        sld,
+        records: [],
+        ownerAddresses: [],
+        gatewayUrl,
+        source: 'fallback',
+      };
+      setResolutionCache(domain, unreachableResult, 12_000);
+      return unreachableResult;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   const app = express();
   app.disable('x-powered-by');
+  if (options.trustProxy !== undefined) {
+    app.set('trust proxy', options.trustProxy);
+  } else if (process.env.TRUST_PROXY !== undefined && process.env.TRUST_PROXY.trim() !== '') {
+    const rawTrust = process.env.TRUST_PROXY.trim().toLowerCase();
+    app.set(
+      'trust proxy',
+      rawTrust === '1' || rawTrust === 'true'
+        ? 1
+        : rawTrust === '0' || rawTrust === 'false'
+          ? false
+          : process.env.TRUST_PROXY,
+    );
+  } else {
+    app.set('trust proxy', isProd ? 1 : false);
+  }
+
+  const envCsp = process.env.CSP_HEADER_VALUE || '';
+  const envFrameMatch = envCsp.match(/frame-ancestors\s+([^;]+)/i);
+  const resolvedFrameAncestors =
+    options.frameAncestors?.trim() ||
+    (envFrameMatch ? envFrameMatch[1].trim() : "'none'");
+  const denyFraming = resolvedFrameAncestors === "'none'";
+
+  const cspHeader = [
+    "default-src 'self'",
+    isProd
+      ? "script-src 'self'"
+      : "script-src 'self' 'unsafe-inline' 'unsafe-eval'",
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "font-src 'self' https://fonts.gstatic.com data:",
+    "img-src 'self' data: blob:",
+    "connect-src 'self' ws: wss:",
+    `frame-ancestors ${resolvedFrameAncestors}`,
+    "base-uri 'none'",
+    "object-src 'none'",
+    "form-action 'self'",
+  ].join('; ');
+
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (denyFraming) {
+      res.setHeader('X-Frame-Options', 'DENY');
+    }
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Content-Security-Policy', cspHeader);
     next();
   });
   app.use(express.json({ limit: '64kb' }));
@@ -747,9 +1485,11 @@ async function startServer() {
   function syncLeaderboardProfileMetadata(profile: WalletProfile) {
     const playerId = `wallet:${profile.walletKey}`;
     const entry = persistedState.leaderboard.find((e) => e.playerId === playerId);
-    if (entry && profile.activeDomain && profile.activeName) {
-      entry.displayName = profile.activeName;
-      entry.domain = profile.activeDomain;
+    if (entry) {
+      if (profile.activeDomain && profile.activeName) {
+        entry.displayName = profile.activeName;
+        entry.domain = profile.activeDomain;
+      }
       entry.accentColor = profile.accentColor;
       entry.ownedDomains = profile.ownedDomains.map((d) => d.domain);
       entry.nameHistory = [...profile.nameHistory];
@@ -790,7 +1530,34 @@ async function startServer() {
     }
   }
 
-  function detachSocketPlayer(ws: WebSocket) {
+  // Reconnect grace timers preserve activeRuns & activeRunDomainOpponents across mid-run socket drops
+  const runGraceTimers = new Map<string, NodeJS.Timeout>();
+
+  function clearRunGraceTimer(playerId: string) {
+    const existing = runGraceTimers.get(playerId);
+    if (existing) {
+      clearTimeout(existing);
+      runGraceTimers.delete(playerId);
+    }
+  }
+
+  function scheduleRunGraceCleanup(playerId: string) {
+    clearRunGraceTimer(playerId);
+    if (!activeRuns.has(playerId) && !activeRunDomainOpponents.has(playerId)) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      runGraceTimers.delete(playerId);
+      if (!activePlayers.has(playerId)) {
+        activeRunDomainOpponents.delete(playerId);
+        activeRuns.delete(playerId);
+      }
+    }, reconnectGraceMs);
+    timer.unref();
+    runGraceTimers.set(playerId, timer);
+  }
+
+  function detachSocketPlayer(ws: WebSocket, explicitLogout: boolean = false) {
     const bound = socketToPlayer.get(ws);
     if (!bound) return;
     const prevRoom = activePlayers.get(bound.playerId)?.roomLevel;
@@ -805,8 +1572,13 @@ async function startServer() {
     }
     if (!stillConnected) {
       activePlayers.delete(bound.playerId);
-      activeRunDomainOpponents.delete(bound.playerId);
-      activeRuns.delete(bound.playerId);
+      if (explicitLogout) {
+        clearRunGraceTimer(bound.playerId);
+        activeRunDomainOpponents.delete(bound.playerId);
+        activeRuns.delete(bound.playerId);
+      } else {
+        scheduleRunGraceCleanup(bound.playerId);
+      }
       broadcastWs({ type: 'player:left', playerId: bound.playerId });
       if (prevRoom !== undefined) {
         evaluateRoomDomainMatchups(prevRoom);
@@ -873,7 +1645,7 @@ async function startServer() {
   function extractSession(req: express.Request): SessionPayload | null {
     const authHeader = req.headers.authorization;
     if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
-    return verifySessionToken(authHeader.slice(7).trim());
+    return verifySessionToken(authHeader.slice(7).trim(), sessionSecret);
   }
 
   // 1. Public Freename .virtualsociety Domain Resolver
@@ -972,23 +1744,65 @@ async function startServer() {
     const requestedDomain =
       challenge.domain ?? (domain ? normalizeVirtualSocietyDomain(domain) : null);
 
+    // Helper: reconcile all .virtualsociety domains held in official Polygon Freename collection 0x465ea4...bee65
+    let polygonScanOk = false;
+    const discoveredPolygonDomains = new Map<string, DiscoveredPolygonDomain>();
+    if (polygonVerifier) {
+      const scan = await polygonVerifier.discoverOwnedDomains(checksumAddr);
+      if (scan.status === 'ok') {
+        polygonScanOk = true;
+        for (const d of scan.domains) {
+          discoveredPolygonDomains.set(d.domain, d);
+        }
+
+        // Revoke any stale Polygon domains no longer owned on-chain
+        const currentPolygonDomains = profile.ownedDomains.filter(
+          (d) => (d.network ?? 'POLYGON').toUpperCase() === 'POLYGON',
+        );
+        for (const cachedDom of currentPolygonDomains) {
+          if (!discoveredPolygonDomains.has(cachedDom.domain)) {
+            revokeDomainFromProfile(profile, cachedDom.domain);
+          }
+        }
+
+        // Attach newly discovered Polygon .virtualsociety domains
+        for (const d of scan.domains) {
+          const { revokedProfiles } = attachAndActivateDomain(
+            profile,
+            {
+              name: d.name,
+              domain: d.domain,
+              network: 'POLYGON',
+              tokenId: d.tokenId,
+              verifiedAt: Date.now(),
+              gatewayUrl: d.gatewayUrl,
+            },
+            false,
+          );
+          for (const revoked of revokedProfiles) {
+            syncLeaderboardProfileMetadata(revoked);
+            const rebuilt = buildIdentityFromProfile(revoked);
+            syncLiveSocketPlayerProfile(revoked, rebuilt.payload);
+          }
+        }
+      }
+    }
+
     let resolutionNote = '';
 
     if (requestedDomain) {
-      const resolved = await resolveFreenameDomain(requestedDomain);
-      if (resolved.exists && resolved.ownerAddresses.includes(key)) {
-        const assignedName = extractAssignedDomainName(requestedDomain);
-        const domainInfo: OwnedDomainInfo = {
-          name: assignedName,
-          domain: requestedDomain,
-          network: resolved.network ?? 'POLYGON',
-          tokenId: resolved.tokenId ?? null,
-          verifiedAt: Date.now(),
-          gatewayUrl: resolved.gatewayUrl,
-        };
+      const discoveredMatch = discoveredPolygonDomains.get(requestedDomain);
+      if (discoveredMatch) {
         const { changed, previousName, revokedProfiles } = attachAndActivateDomain(
           profile,
-          domainInfo,
+          {
+            name: discoveredMatch.name,
+            domain: discoveredMatch.domain,
+            network: 'POLYGON',
+            tokenId: discoveredMatch.tokenId,
+            verifiedAt: Date.now(),
+            gatewayUrl: discoveredMatch.gatewayUrl,
+          },
           true,
         );
         syncLeaderboardProfileMetadata(profile);
@@ -999,45 +1813,114 @@ async function startServer() {
         }
         resolutionNote =
           changed && previousName
-            ? `Verified ${requestedDomain}! Active name switched from "${previousName}" to "${assignedName}" (recorded in public Name History).`
-            : `Verified ${requestedDomain}! Assigned player name: "${assignedName}".`;
-      } else if (resolved.exists && resolved.ownerAddresses.length > 0) {
-        res.status(403).json({
-          error: `${requestedDomain} resolves to a different wallet address on Freename. Connect the owning wallet or set your ETH/MATIC record on freename.com.`,
-          resolved,
-        });
-        return;
-      } else if (resolved.exists) {
-        resolutionNote = `${requestedDomain} was found on Freename, but has no ETH/MATIC wallet record matching your wallet yet. Add your wallet record in Freename Manager to activate your "${extractAssignedDomainName(requestedDomain)}" domain identity and Ranked Leaderboard eligibility.`;
+            ? storageStatus === 'ok'
+              ? `Verified ${requestedDomain} on Polygon Freename collection! Active name switched from "${previousName}" to "${discoveredMatch.name}" (recorded in public Name History).`
+              : `Verified ${requestedDomain} on Polygon! Active name switched from "${previousName}" to "${discoveredMatch.name}" for this session (server storage is read-only).`
+            : storageStatus === 'ok'
+              ? `Verified ${requestedDomain} on Polygon Freename collection! Assigned player name: "${discoveredMatch.name}".`
+              : `Verified ${requestedDomain} on Polygon! Assigned player name: "${discoveredMatch.name}" for this session (server storage is read-only).`;
       } else {
-        resolutionNote = `${requestedDomain} is not yet registered on Freename. You can still play casually as a free player, or mint your .virtualsociety name on freename.com to unlock Ranked Leaderboard matches.`;
+        const resolved = await resolveFreenameDomain(requestedDomain, { bypassCache: true });
+        const netUpper = (resolved.network ?? 'POLYGON').toUpperCase();
+        if (resolved.exists && netUpper !== 'POLYGON') {
+          res.status(403).json({
+            error: `${requestedDomain} is minted on ${netUpper}. Polygon Chain is supported currently — more chains coming soon.`,
+            resolved,
+          });
+          return;
+        }
+        if (resolved.exists && resolved.ownerAddresses.includes(key)) {
+          const assignedName = extractAssignedDomainName(requestedDomain);
+          const domainInfo: OwnedDomainInfo = {
+            name: assignedName,
+            domain: requestedDomain,
+            network: netUpper,
+            tokenId: resolved.tokenId ?? null,
+            verifiedAt: Date.now(),
+            gatewayUrl: resolved.gatewayUrl,
+          };
+          const { changed, previousName, revokedProfiles } = attachAndActivateDomain(
+            profile,
+            domainInfo,
+            true,
+          );
+          syncLeaderboardProfileMetadata(profile);
+          for (const revoked of revokedProfiles) {
+            syncLeaderboardProfileMetadata(revoked);
+            const rebuilt = buildIdentityFromProfile(revoked);
+            syncLiveSocketPlayerProfile(revoked, rebuilt.payload);
+          }
+          resolutionNote =
+            changed && previousName
+              ? storageStatus === 'ok'
+                ? `Verified ${requestedDomain}! Active name switched from "${previousName}" to "${assignedName}" (recorded in public Name History).`
+                : `Verified ${requestedDomain}! Active name switched from "${previousName}" to "${assignedName}" for this session (server storage is read-only).`
+              : storageStatus === 'ok'
+                ? `Verified ${requestedDomain}! Assigned player name: "${assignedName}".`
+                : `Verified ${requestedDomain}! Assigned player name: "${assignedName}" for this session (server storage is read-only).`;
+        } else if (resolved.exists && resolved.ownerAddresses.length > 0) {
+          res.status(403).json({
+            error: `${requestedDomain} is owned by a different wallet on Polygon Freename collection. Connect the owning wallet to use this name.`,
+            resolved,
+          });
+          return;
+        } else if (resolved.exists) {
+          resolutionNote = `${requestedDomain} was found on Freename, but has no matching Polygon owner record for your wallet yet. Polygon Chain is supported currently (more coming soon).`;
+        } else if (resolved.status === 'not_found') {
+          resolutionNote = `${requestedDomain} is not yet registered on Polygon Freename collection. Signed in for Casual Free Play.`;
+        } else {
+          resolutionNote = `Could not confirm ${requestedDomain} right now (${resolved.status}). Signed in for Free Play until resolver responds.`;
+        }
       }
     } else if (profile.activeDomain && profile.activeName) {
-      // Re-verify active domain ownership against Freename so transferred domains cannot persist
-      const recheck = await resolveFreenameDomain(profile.activeDomain);
-      if (
-        recheck.source === 'freename_api' &&
-        (!recheck.exists || !recheck.ownerAddresses.includes(key))
-      ) {
-        const former = profile.activeDomain;
-        revokeDomainFromProfile(profile, former);
-        syncLeaderboardProfileMetadata(profile);
-        resolutionNote = profile.activeDomain
-          ? `Ownership of ${former} changed on Freename; switched active name to "${profile.activeName}" (${profile.activeDomain}).`
-          : `Ownership of ${former} no longer resolves to this wallet on Freename. Signed in for Free Play until you verify an owned .virtualsociety domain.`;
+      // If polygonScanOk already confirmed ownership in profile.ownedDomains, keep it; otherwise re-verify
+      if (!polygonScanOk) {
+        const recheck = await resolveFreenameDomain(profile.activeDomain, { bypassCache: true });
+        if (
+          recheck.source === 'freename_api' &&
+          (!recheck.exists || !recheck.ownerAddresses.includes(key))
+        ) {
+          const former = profile.activeDomain;
+          revokeDomainFromProfile(profile, former);
+          syncLeaderboardProfileMetadata(profile);
+          resolutionNote = profile.activeDomain
+            ? `Ownership of ${former} changed on Polygon; switched active name to "${profile.activeName}" (${profile.activeDomain}).`
+            : `Ownership of ${former} no longer resolves to this wallet. Signed in for Free Play until you verify an owned .virtualsociety domain.`;
+        } else {
+          resolutionNote = `Welcome back, ${profile.activeName} (${profile.activeDomain})!`;
+        }
       } else {
-        resolutionNote = `Welcome back, ${profile.activeName} (${profile.activeDomain})!`;
+        syncLeaderboardProfileMetadata(profile);
+        resolutionNote =
+          discoveredPolygonDomains.size > 1
+            ? `Welcome back, ${profile.activeName}! Found ${discoveredPolygonDomains.size} .virtualsociety domains on your Polygon wallet.`
+            : `Welcome back, ${profile.activeName} (${profile.activeDomain})!`;
       }
-    } else {
+    } else if (profile.ownedDomains.length > 0) {
+      // Auto-activate first verified .virtualsociety domain discovered on Polygon collection!
+      const firstOwned = profile.ownedDomains[0];
+      attachAndActivateDomain(profile, firstOwned, true);
+      syncLeaderboardProfileMetadata(profile);
       resolutionNote =
-        'Wallet signed in for Free Play. Add & verify a .virtualsociety domain you own to assign your domain name and unlock Ranked Leaderboard matches.';
+        profile.ownedDomains.length > 1
+          ? `Found ${profile.ownedDomains.length} .virtualsociety domains on Polygon Freename collection! Assigned "${firstOwned.name}" (${firstOwned.domain}) — switch names anytime in Domain Manager.`
+          : `Verified ${firstOwned.domain} from Polygon Freename collection! Assigned player name: "${firstOwned.name}".`;
+    } else {
+      resolutionNote = polygonScanOk
+        ? 'No .virtualsociety domains found on this wallet in the Polygon Freename collection. Playing in Casual Free Play mode (Polygon Chain supported currently, more coming soon).'
+        : 'Wallet signed in for Free Play. Add & verify a Polygon .virtualsociety domain you own to assign your domain name and unlock Ranked Leaderboard matches.';
     }
 
     const { identity } = buildIdentityFromProfile(profile);
-    res.json({ identity, resolutionNote });
+    res.json({
+      identity,
+      resolutionNote,
+      persisted: storageStatus === 'ok',
+      storage: storageStatus,
+    });
   });
 
-  // 4. Add & Verify Another .virtualsociety Domain Owned by the Signed-In Wallet
+  // 4. Add & Verify Another .virtualsociety Domain Owned by the Signed-In Wallet (Polygon Chain Supported)
   app.post('/api/wallet/domains/add', domainMutateRateLimit, async (req, res) => {
     const session = extractSession(req);
     if (!session || !session.walletAddress) {
@@ -1057,37 +1940,87 @@ async function startServer() {
 
     const activate = req.body?.activate !== false;
     const walletKey = session.walletAddress.toLowerCase();
-    const resolved = await resolveFreenameDomain(normalized);
+    const resolved = await resolveFreenameDomain(normalized, { bypassCache: true });
 
-    if (!resolved.exists) {
-      res.status(404).json({
-        error: `${normalized} is not registered or resolved on Freename yet. Mint it at freename.com first.`,
-      });
-      return;
+    let verifiedDomainInfo: OwnedDomainInfo | null = null;
+    if (
+      resolved.exists &&
+      (resolved.network ?? 'POLYGON').toUpperCase() === 'POLYGON' &&
+      resolved.ownerAddresses.includes(walletKey)
+    ) {
+      verifiedDomainInfo = {
+        name: extractAssignedDomainName(normalized),
+        domain: normalized,
+        network: 'POLYGON',
+        tokenId: resolved.tokenId ?? null,
+        verifiedAt: Date.now(),
+        gatewayUrl: resolved.gatewayUrl,
+      };
+    } else if (
+      resolved.status === 'unreadable' ||
+      resolved.status === 'unreachable' ||
+      !resolved.exists
+    ) {
+      // Fallback directly to Polygon Freename ERC-721 collection if Freename HTTP resolver is unreachable or stale
+      if (polygonVerifier) {
+        const scan = await polygonVerifier.discoverOwnedDomains(
+          session.walletAddress,
+          { bypassCache: true },
+        );
+        if (scan.status === 'ok') {
+          const match = scan.domains.find((d) => d.domain === normalized);
+          if (match) {
+            verifiedDomainInfo = {
+              name: match.name,
+              domain: match.domain,
+              network: 'POLYGON',
+              tokenId: match.tokenId,
+              verifiedAt: Date.now(),
+              gatewayUrl: match.gatewayUrl,
+            };
+          }
+        }
+      }
     }
 
-    if (!resolved.ownerAddresses.includes(walletKey)) {
+    if (!verifiedDomainInfo) {
+      if (resolved.status === 'unreadable' || resolved.status === 'unreachable') {
+        res.status(502).json({
+          error: `Could not verify ${normalized} with Freename right now (${resolved.status}). Please try again shortly.`,
+          resolved,
+        });
+        return;
+      }
+
+      if (!resolved.exists) {
+        res.status(404).json({
+          error: `${normalized} is not registered or resolved on Freename yet. Mint it on Polygon at freename.com first.`,
+        });
+        return;
+      }
+
+      const netUpper = (resolved.network ?? 'POLYGON').toUpperCase();
+      if (netUpper !== 'POLYGON') {
+        res.status(403).json({
+          error: `${normalized} is minted on ${netUpper}. Polygon Chain is supported currently — more chains coming soon.`,
+        });
+        return;
+      }
+
       res.status(403).json({
         error:
           resolved.ownerAddresses.length > 0
-            ? `${normalized} belongs to a different wallet on Freename. You can only attach .virtualsociety domains owned by your connected wallet.`
-            : `${normalized} has no ETH/MATIC wallet record set on Freename matching your wallet.`,
+            ? `${normalized} belongs to a different wallet on Polygon Freename collection. You are not authorized to attach this name.`
+            : `${normalized} has no matching Polygon owner record for your wallet.`,
       });
       return;
     }
 
     const profile = getOrCreateWalletProfile(session.walletAddress);
-    const assignedName = extractAssignedDomainName(normalized);
+    const assignedName = verifiedDomainInfo.name;
     const { changed, previousName, revokedProfiles } = attachAndActivateDomain(
       profile,
-      {
-        name: assignedName,
-        domain: normalized,
-        network: resolved.network ?? 'POLYGON',
-        tokenId: resolved.tokenId ?? null,
-        verifiedAt: Date.now(),
-        gatewayUrl: resolved.gatewayUrl,
-      },
+      verifiedDomainInfo,
       activate,
     );
 
@@ -1118,15 +2051,22 @@ async function startServer() {
       broadcastWs({ type: 'chat:message', message: switchMsg });
     }
 
+    const persisted = storageStatus === 'ok';
     res.json({
       identity,
+      persisted,
+      storage: storageStatus,
       message: activate
-        ? `Attached & activated "${assignedName}" (${normalized}) on your wallet!`
-        : `Attached ${normalized} to your wallet's domain list.`,
+        ? persisted
+          ? `Verified on Polygon & activated "${assignedName}" (${normalized}) on your wallet!`
+          : `Verified on Polygon & activated "${assignedName}" (${normalized}) for this session (server storage is read-only).`
+        : persisted
+          ? `Attached ${normalized} to your wallet's domain list.`
+          : `Attached ${normalized} for this session (server storage is read-only).`,
     });
   });
 
-  // 5. Switch Active .virtualsociety Name Among Wallet's Verified Domains (Re-verifies Ownership & Records History!)
+  // 5. Switch Active .virtualsociety Name Among Wallet's Verified Domains (Live Polygon Authorization Check & History!)
   app.post('/api/wallet/domains/select', domainMutateRateLimit, async (req, res) => {
     const session = extractSession(req);
     if (!session || !session.walletAddress) {
@@ -1144,24 +2084,63 @@ async function startServer() {
     const owned = profile.ownedDomains.find((d) => d.domain === normalized);
     if (!owned) {
       res.status(403).json({
-        error: `${normalized} is not verified on this wallet yet. Verify it first to switch to it.`,
+        error: `Not authorized: ${normalized} is not verified on this wallet. Sync or verify an owned Polygon .virtualsociety domain first.`,
       });
       return;
     }
 
-    // Re-verify live Freename ownership to ensure transferred domains cannot be re-selected
+    if ((owned.network ?? 'POLYGON').toUpperCase() !== 'POLYGON') {
+      res.status(403).json({
+        error: `${normalized} is on ${owned.network}. Polygon Chain is supported currently — more chains coming soon.`,
+      });
+      return;
+    }
+
+    // Authoritative authorization check directly against Polygon collection 0x465ea4967479a96d4490d575b5a6cc2b4a4bee65
     const walletKey = session.walletAddress.toLowerCase();
-    const recheck = await resolveFreenameDomain(normalized);
-    if (
-      recheck.source === 'freename_api' &&
-      (!recheck.exists || !recheck.ownerAddresses.includes(walletKey))
-    ) {
+    let authorized = false;
+    let verifiedOnChain = false;
+
+    const tokenId =
+      owned.tokenId ??
+      (await resolveFreenameDomain(normalized, { bypassCache: true })).tokenId ??
+      null;
+    if (polygonVerifier && tokenId) {
+      const check = await polygonVerifier.verifyTokenOwner(tokenId, {
+        bypassCache: true,
+      });
+      if (check.status === 'ok') {
+        verifiedOnChain = true;
+        authorized = check.owner === walletKey;
+      } else if (check.status === 'not_found') {
+        verifiedOnChain = true;
+        authorized = false;
+      }
+    }
+
+    if (!verifiedOnChain) {
+      const recheck = await resolveFreenameDomain(normalized, { bypassCache: true });
+      if (recheck.source === 'freename_api') {
+        const netUpper = (recheck.network ?? 'POLYGON').toUpperCase();
+        authorized =
+          recheck.exists &&
+          netUpper === 'POLYGON' &&
+          recheck.ownerAddresses.includes(walletKey);
+      } else {
+        res.status(502).json({
+          error: `Could not confirm Polygon ownership authorization for ${normalized} right now. Please retry shortly.`,
+        });
+        return;
+      }
+    }
+
+    if (!authorized) {
       revokeDomainFromProfile(profile, normalized);
       syncLeaderboardProfileMetadata(profile);
       const { payload, identity } = buildIdentityFromProfile(profile);
       syncLiveSocketPlayerProfile(profile, payload);
       res.status(403).json({
-        error: `${normalized} no longer resolves to your wallet on Freename and has been detached.`,
+        error: `Not authorized to select ${normalized}: ownership on Polygon Freename collection (0x465ea4...bee65) no longer matches your wallet.`,
         identity,
       });
       return;
@@ -1169,7 +2148,7 @@ async function startServer() {
 
     const { changed, previousName, revokedProfiles } = attachAndActivateDomain(
       profile,
-      owned,
+      { ...owned, tokenId: tokenId ?? owned.tokenId ?? null },
       true,
     );
     syncLeaderboardProfileMetadata(profile);
@@ -1199,11 +2178,101 @@ async function startServer() {
       broadcastWs({ type: 'chat:message', message: switchMsg });
     }
 
+    const persisted = storageStatus === 'ok';
     res.json({
       identity,
+      persisted,
+      storage: storageStatus,
       message: changed
-        ? `Active name changed to "${owned.name}" (${owned.domain}). Previous name saved in public history.`
+        ? persisted
+          ? `Active name changed to "${owned.name}" (${owned.domain}). Previous name saved in public history.`
+          : `Active name changed to "${owned.name}" (${owned.domain}) for this session (server storage is read-only).`
         : `"${owned.name}" is already your active .virtualsociety name.`,
+    });
+  });
+
+  // 5b. Sync All .virtualsociety Domains from Official Polygon Freename Collection
+  app.post('/api/wallet/domains/sync', domainMutateRateLimit, async (req, res) => {
+    const session = extractSession(req);
+    if (!session || !session.walletAddress) {
+      res.status(401).json({ error: 'Wallet authentication required.' });
+      return;
+    }
+
+    if (!polygonVerifier) {
+      res.status(503).json({
+        error: 'Polygon Freename collection verifier is currently unavailable.',
+      });
+      return;
+    }
+
+    const scan = await polygonVerifier.discoverOwnedDomains(session.walletAddress, {
+      bypassCache: true,
+    });
+    if (scan.status !== 'ok') {
+      res.status(502).json({
+        error:
+          'Could not reach Polygon Freename collection (0x465ea4...bee65) right now. Please try again shortly.',
+      });
+      return;
+    }
+
+    const profile = getOrCreateWalletProfile(session.walletAddress);
+    const discoveredMap = new Map(scan.domains.map((d) => [d.domain, d]));
+
+    // Revoke any Polygon domains no longer held by this wallet on-chain
+    const existingPolygonDomains = profile.ownedDomains.filter(
+      (d) => (d.network ?? 'POLYGON').toUpperCase() === 'POLYGON',
+    );
+    for (const cachedDom of existingPolygonDomains) {
+      if (!discoveredMap.has(cachedDom.domain)) {
+        revokeDomainFromProfile(profile, cachedDom.domain);
+      }
+    }
+
+    // Attach all discovered Polygon .virtualsociety domains
+    for (const d of scan.domains) {
+      const { revokedProfiles } = attachAndActivateDomain(
+        profile,
+        {
+          name: d.name,
+          domain: d.domain,
+          network: 'POLYGON',
+          tokenId: d.tokenId,
+          verifiedAt: Date.now(),
+          gatewayUrl: d.gatewayUrl,
+        },
+        false,
+      );
+      for (const revoked of revokedProfiles) {
+        syncLeaderboardProfileMetadata(revoked);
+        const rebuilt = buildIdentityFromProfile(revoked);
+        syncLiveSocketPlayerProfile(revoked, rebuilt.payload);
+      }
+    }
+
+    // Auto-activate first owned domain if none is currently active
+    if (!profile.activeDomain && profile.ownedDomains.length > 0) {
+      attachAndActivateDomain(profile, profile.ownedDomains[0], true);
+    }
+
+    syncLeaderboardProfileMetadata(profile);
+    const { payload, identity } = buildIdentityFromProfile(profile);
+    syncLiveSocketPlayerProfile(profile, payload);
+
+    const persisted = storageStatus === 'ok';
+    const count = scan.domains.length;
+    res.json({
+      identity,
+      syncedCount: count,
+      persisted,
+      storage: storageStatus,
+      message:
+        count === 0
+          ? 'No .virtualsociety domains found on this wallet in the Polygon Freename collection (0x465ea4...bee65). Polygon Chain supported currently — more coming soon.'
+          : persisted
+            ? `Synced ${count} .virtualsociety ${count === 1 ? 'domain' : 'domains'} from Polygon Freename collection! Active name: "${payload.displayName}".`
+            : `Synced ${count} .virtualsociety ${count === 1 ? 'domain' : 'domains'} from Polygon for this session (server storage is read-only).`,
     });
   });
 
@@ -1214,8 +2283,46 @@ async function startServer() {
       .trim()
       .replace(/[^a-zA-Z0-9_-]/g, '')
       .slice(0, 18);
+
+    if (cleaned) {
+      const candidateLower = cleaned.toLowerCase();
+      const reservedNames = new Set<string>([
+        'virtualsociety',
+        'virtualsocietyhq',
+        'hq',
+      ]);
+      for (const p of activePlayers.values()) {
+        if (p.domainVerified) {
+          reservedNames.add(p.displayName.toLowerCase());
+          if (p.domain) {
+            reservedNames.add(extractAssignedDomainName(p.domain).toLowerCase());
+          }
+        }
+      }
+      for (const wp of Object.values(persistedState.walletProfiles)) {
+        if (wp.activeName) reservedNames.add(wp.activeName.toLowerCase());
+        for (const d of wp.ownedDomains) {
+          reservedNames.add(d.name.toLowerCase());
+        }
+      }
+      for (const lb of persistedState.leaderboard) {
+        reservedNames.add(lb.displayName.toLowerCase());
+        reservedNames.add(extractAssignedDomainName(lb.domain).toLowerCase());
+      }
+
+      if (reservedNames.has(candidateLower)) {
+        res.status(409).json({
+          error:
+            'That handle matches a verified .virtualsociety domain owner name. Please choose a different guest handle.',
+        });
+        return;
+      }
+    }
+
     const suffix = crypto.randomBytes(2).toString('hex').toUpperCase();
-    const displayName = cleaned ? `${cleaned} (Guest)` : `Explorer-${suffix}`;
+    const displayName = cleaned
+      ? `${cleaned} (Guest)`
+      : `Explorer-${suffix} (Guest)`;
     const id = `guest:${crypto.randomBytes(8).toString('hex')}`;
 
     const payload: SessionPayload = {
@@ -1232,7 +2339,7 @@ async function startServer() {
       exp: Date.now() + 12 * 60 * 60 * 1000,
     };
 
-    const token = signSessionToken(payload);
+    const token = signSessionToken(payload, sessionSecret);
     res.json({
       identity: {
         ...payload,
@@ -1264,6 +2371,7 @@ async function startServer() {
       onlineCount: activePlayers.size,
       verifiedOnline,
       totalRankedOwners: items.length,
+      storage: storageStatus,
     });
   });
 
@@ -1275,12 +2383,41 @@ async function startServer() {
       return;
     }
 
+    const verifiedOwnersOnline = Array.from(activePlayers.values()).filter(
+      (p) => p.domainVerified,
+    ).length;
+    const logReject = (
+      rule: string,
+      reason: string,
+      extra: {
+        domain?: string | null;
+        roomLevel?: number | null;
+        opponentCount?: number;
+      } = {},
+    ) => {
+      logger.warn(
+        '[VirtualSociety][Leaderboard][REJECT]',
+        JSON.stringify({
+          rule,
+          playerId: session.id,
+          domain: extra.domain ?? session.domain ?? null,
+          roomLevel:
+            extra.roomLevel ?? activePlayers.get(session.id)?.roomLevel ?? null,
+          opponentCount: extra.opponentCount ?? 0,
+          verifiedOwnersOnline,
+          reason,
+        }),
+      );
+    };
+
     // Rule 1: Guests & non-domain wallets can play freely, but never appear on or affect the Leaderboard
     if (!session.domainVerified || !session.domain || !session.walletAddress) {
+      const reason =
+        'Casual Free Play — Only verified .virtualsociety domain owners competing against other domain owners are ranked on the official Leaderboard.';
+      logReject('rule1_verified_domain_required', reason);
       res.json({
         ranked: false,
-        reason:
-          'Casual Free Play — Only verified .virtualsociety domain owners competing against other domain owners are ranked on the official Leaderboard.',
+        reason,
       });
       return;
     }
@@ -1288,34 +2425,87 @@ async function startServer() {
     // Verify against CURRENT server-side WalletProfile (prevents stale token submission after domain transfer/revocation)
     const profile = getOrCreateWalletProfile(session.walletAddress);
     if (!profile.activeDomain || !profile.activeName) {
+      const reason =
+        'No active verified .virtualsociety domain is currently attached to this wallet.';
+      logReject('rule2_active_domain_required', reason, { domain: null });
       res.json({
         ranked: false,
-        reason:
-          'No active verified .virtualsociety domain is currently attached to this wallet.',
+        reason,
       });
       return;
     }
 
-    // Rule 2: Prevent replay / score-farming loops — must correspond to an active, unsubmitted live run lasting >= 6s
+    // Rule 3: Prevent replay / score-farming loops — must correspond to an active, unsubmitted live run lasting >= minRunDurationMs
     const currentRun = activeRuns.get(session.id);
     if (!currentRun || currentRun.submitted) {
+      const reason =
+        'Run already recorded or not started from an active live district session.';
+      logReject('rule3_active_run_required', reason, {
+        domain: profile.activeDomain,
+      });
       res.json({
         ranked: false,
-        reason:
-          'Run already recorded or not started from an active live district session.',
+        reason,
       });
       return;
     }
-    if (Date.now() - currentRun.startedAt < 6_000) {
+    if (Date.now() - currentRun.startedAt < minRunDurationMs) {
+      const reason =
+        'Shift ended too quickly to count as a Ranked .virtualsociety Match.';
+      logReject('rule4_min_duration', reason, {
+        domain: profile.activeDomain,
+        roomLevel: currentRun.roomLevel,
+      });
       res.json({
         ranked: false,
-        reason:
-          'Shift ended too quickly to count as a Ranked .virtualsociety Match.',
+        reason,
       });
       return;
     }
 
-    // Rule 3: Must have played in a live district room alongside at least one OTHER verified .virtualsociety owner
+    // Validate score & bounds BEFORE consuming currentRun.submitted so 400 validation errors never poison a valid run
+    const body = req.body ?? {};
+    const rawScore = Number(body.score);
+    const level = Math.max(1, Math.min(50, Math.floor(Number(body.level) || 1)));
+    const deliveredCount = Math.max(
+      0,
+      Math.min(30, Math.floor(Number(body.deliveredCount) || 0)),
+    );
+    const maxCombo = Math.max(
+      0,
+      Math.min(60, Math.floor(Number(body.maxCombo) || 0)),
+    );
+    const vehicleId = sanitizeVehicleId(body.vehicleId);
+
+    const runDurationMs = Math.max(0, Date.now() - currentRun.startedAt);
+    const enforceDurationPlausibility =
+      minRunDurationMs >= DEFAULT_MIN_RUN_DURATION_MS;
+    const maxDeliveriesForDuration = enforceDurationPlausibility
+      ? Math.max(1, Math.floor(runDurationMs / 1200) + 2)
+      : 30;
+    const maxPlausibleRawScore = computeMaxPlausibleRawScore({
+      deliveredCount,
+      level,
+      maxCombo,
+      ...(enforceDurationPlausibility ? { runDurationMs } : {}),
+    });
+    if (
+      !Number.isFinite(rawScore) ||
+      rawScore < 0 ||
+      deliveredCount > maxDeliveriesForDuration ||
+      rawScore > maxPlausibleRawScore ||
+      rawScore > 1_000_000
+    ) {
+      const reason = 'Score out of valid bounds.';
+      logReject('rule6_score_plausibility', reason, {
+        domain: profile.activeDomain,
+        roomLevel: currentRun.roomLevel,
+      });
+      res.status(400).json({ error: reason });
+      return;
+    }
+
+    // Rule 5: Must have played in a live district room alongside at least one OTHER verified .virtualsociety owner
     const opponentsMap = activeRunDomainOpponents.get(session.id);
     const opponentNames = opponentsMap ? Array.from(opponentsMap.values()) : [];
 
@@ -1334,44 +2524,23 @@ async function startServer() {
       }
     }
 
-    // Consume this run atomically so it can never be replayed
+    // Consume this run atomically only after payload validation succeeds
     currentRun.submitted = true;
+    clearRunGraceTimer(session.id);
     activeRunDomainOpponents.delete(session.id);
 
     if (opponentNames.length === 0) {
+      const reason =
+        'Solo / Casual Run — Leaderboard rankings only count live matches played between verified .virtualsociety domain owners (solo/AI or guest-only runs do not affect rankings).';
+      logReject('rule5_verified_opponent_required', reason, {
+        domain: profile.activeDomain,
+        roomLevel: currentRun.roomLevel,
+        opponentCount: 0,
+      });
       res.json({
         ranked: false,
-        reason:
-          'Solo / Casual Run — Leaderboard rankings only count live matches played between verified .virtualsociety domain owners (solo/AI or guest-only runs do not affect rankings).',
+        reason,
       });
-      return;
-    }
-
-    const body = req.body ?? {};
-    const rawScore = Number(body.score);
-    const level = Math.max(1, Math.min(50, Math.floor(Number(body.level) || 1)));
-    const deliveredCount = Math.max(
-      0,
-      Math.min(30, Math.floor(Number(body.deliveredCount) || 0)),
-    );
-    const maxCombo = Math.max(
-      0,
-      Math.min(50, Math.floor(Number(body.maxCombo) || 0)),
-    );
-    const vehicleId = sanitizeVehicleId(body.vehicleId);
-
-    // Score plausibility guard against forged API payloads
-    const maxPlausibleRawScore = Math.max(
-      2_500,
-      deliveredCount * 4_500 + level * 1_500 + 8_000,
-    );
-    if (
-      !Number.isFinite(rawScore) ||
-      rawScore < 0 ||
-      rawScore > maxPlausibleRawScore ||
-      rawScore > 250_000
-    ) {
-      res.status(400).json({ error: 'Score out of valid bounds.' });
       return;
     }
 
@@ -1421,7 +2590,21 @@ async function startServer() {
       });
     }
 
-    scheduleSaveState();
+    // Cap leaderboard strictly to top 200 entries by bestScore
+    persistedState.leaderboard.sort(
+      (a, b) =>
+        b.bestScore - a.bestScore ||
+        b.domainMatchesPlayed - a.domainMatchesPlayed ||
+        b.totalDeliveries - a.totalDeliveries,
+    );
+    if (persistedState.leaderboard.length > MAX_LEADERBOARD_ENTRIES) {
+      persistedState.leaderboard = persistedState.leaderboard.slice(
+        0,
+        MAX_LEADERBOARD_ENTRIES,
+      );
+    }
+
+    const persisted = persistStateNow();
 
     const milestoneMsg: StoredChatMessage = {
       id: crypto.randomUUID(),
@@ -1439,17 +2622,37 @@ async function startServer() {
     appendChatMessage(milestoneMsg);
     broadcastWs({ type: 'chat:message', message: milestoneMsg });
 
-    const sorted = [...persistedState.leaderboard].sort(
-      (a, b) => b.bestScore - a.bestScore,
+    const rankIdx = persistedState.leaderboard.findIndex(
+      (e) => e.playerId === session.id,
     );
-    const rank = sorted.findIndex((e) => e.playerId === session.id) + 1;
+    const rank = rankIdx >= 0 ? rankIdx + 1 : persistedState.leaderboard.length + 1;
+
+    logger.info(
+      '[VirtualSociety][Leaderboard][ACCEPT]',
+      JSON.stringify({
+        playerId: session.id,
+        domain: activeDomain,
+        displayName: activeName,
+        roomLevel: level,
+        rawScore,
+        recordedScore: finalScore,
+        rank,
+        opponentCount: opponentNames.length,
+        verifiedOwnersOnline,
+        persisted,
+      }),
+    );
 
     res.json({
       ranked: true,
-      reason: `Ranked .virtualsociety Match recorded vs ${opponentNames.join(', ')}!`,
+      persisted,
+      storage: storageStatus,
+      reason: persisted
+        ? `Ranked .virtualsociety Match recorded vs ${opponentNames.join(', ')}!`
+        : `Ranked .virtualsociety Match recorded in memory vs ${opponentNames.join(', ')} (server storage is read-only; will not survive restart).`,
       recordedScore: finalScore,
       rank,
-      totalEntries: sorted.length,
+      totalEntries: persistedState.leaderboard.length,
       opponents: opponentNames,
     });
   });
@@ -1467,10 +2670,14 @@ async function startServer() {
       tld: `.${TLD}`,
       gateway: 'https://virtualsociety.top',
       registrar: 'https://freename.com',
+      supportedChain: 'POLYGON',
+      polygonContract: FREENAME_POLYGON_CONTRACT,
+      openseaCollection: FREENAME_OPENSEA_COLLECTION_URL,
       onlineCount: activePlayers.size,
       verifiedOnline: Array.from(activePlayers.values()).filter((p) => p.domainVerified)
         .length,
       leaderboardCount: persistedState.leaderboard.length,
+      storage: storageStatus,
     });
   });
 
@@ -1516,18 +2723,20 @@ async function startServer() {
 
       const type = msg.type;
       if (type === 'logout') {
-        detachSocketPlayer(ws);
+        detachSocketPlayer(ws, true);
         return;
       }
 
       if (type === 'auth') {
         const session = verifySessionToken(
           typeof msg.token === 'string' ? msg.token : null,
+          sessionSecret,
         );
         if (!session) {
           ws.send(JSON.stringify({ type: 'auth:error', error: 'Invalid session token.' }));
           return;
         }
+        clearRunGraceTimer(session.id);
 
         // If this socket was previously authenticated as a DIFFERENT player, clean up the old ghost player
         const prevBound = socketToPlayer.get(ws);
@@ -1653,22 +2862,13 @@ async function startServer() {
         current.isBoosting = Boolean(msg.isBoosting);
         current.score = Math.max(
           0,
-          Math.min(250_000, Math.floor(num(msg.score, current.score))),
+          Math.min(1_000_000, Math.floor(num(msg.score, current.score))),
         );
         current.deliveredCount = Math.max(
           0,
           Math.min(30, Math.floor(num(msg.deliveredCount, current.deliveredCount))),
         );
         current.lastUpdated = now;
-
-        // Ensure an active run tracker exists if the player started driving before run:start arrived
-        if (!activeRuns.has(current.id)) {
-          activeRuns.set(current.id, {
-            roomLevel: current.roomLevel,
-            startedAt: now,
-            submitted: false,
-          });
-        }
 
         if (prevRoom !== current.roomLevel) {
           evaluateRoomDomainMatchups(prevRoom);
@@ -1749,7 +2949,7 @@ async function startServer() {
   });
 
   // WebSocket ping/pong liveness heartbeat (30s) — cleanly drops dead sockets without ever evicting idle lobby/chat users!
-  setInterval(() => {
+  const heartbeatInterval = setInterval(() => {
     for (const client of wss.clients) {
       if (socketAlive.get(client) === false) {
         socketAlive.delete(client);
@@ -1777,15 +2977,23 @@ async function startServer() {
       if (!connectedIds.has(id)) {
         const prevRoom = p.roomLevel;
         activePlayers.delete(id);
-        activeRunDomainOpponents.delete(id);
-        activeRuns.delete(id);
+        scheduleRunGraceCleanup(id);
         broadcastWs({ type: 'player:left', playerId: id });
         evaluateRoomDomainMatchups(prevRoom);
       }
     }
   }, 30_000);
+  heartbeatInterval.unref();
 
-  if (!IS_PROD) {
+  // Unknown API / plain HTTP WS requests always return 404 JSON instead of falling through to SPA index.html
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+  app.use('/ws', (_req, res) => {
+    res.status(404).json({ error: 'WebSocket endpoint requires an upgrade.' });
+  });
+
+  if (!isProd && options.mountVite !== false) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -1793,21 +3001,96 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distPath));
     app.get('*', (_req, res) => {
       res.sendFile(path.resolve(distPath, 'index.html'));
     });
   }
 
-  server.listen(PORT, '0.0.0.0', () => {
-    console.log(
-      `[VirtualSociety.top] Full-stack Web3 Multiplayer server running at http://localhost:${PORT}`,
-    );
-  });
+  let closed = false;
+  async function close(): Promise<void> {
+    if (closed) return;
+    closed = true;
+    clearInterval(heartbeatInterval);
+    for (const t of runGraceTimers.values()) {
+      clearTimeout(t);
+    }
+    runGraceTimers.clear();
+    if (persistTimer) {
+      persistStateNow();
+    }
+    for (const client of wss.clients) {
+      try {
+        client.terminate();
+      } catch {
+        // ignore
+      }
+    }
+    await new Promise<void>((resolve) => {
+      wss.close(() => resolve());
+    });
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+    });
+  }
+
+  async function listen(): Promise<number> {
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(port, '0.0.0.0', () => {
+        server.off('error', reject);
+        resolve();
+      });
+    });
+    const addr = server.address();
+    return typeof addr === 'object' && addr ? addr.port : port;
+  }
+
+  return {
+    app,
+    server,
+    wss,
+    listen,
+    close,
+    flushState: persistStateNow,
+    getStorageStatus: () => storageStatus,
+    getPort: () => {
+      const addr = server.address();
+      return typeof addr === 'object' && addr ? addr.port : port;
+    },
+  };
 }
 
-startServer().catch((err) => {
-  console.error('[VirtualSociety] Fatal boot error:', err);
-  process.exit(1);
-});
+let isMainModule = false;
+if (typeof process.argv[1] === 'string') {
+  try {
+    isMainModule =
+      fs.realpathSync(path.resolve(process.argv[1])) ===
+      fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    isMainModule = false;
+  }
+}
+
+if (isMainModule) {
+  createAppServer()
+    .then(async (instance) => {
+      const boundPort = await instance.listen();
+      console.log(
+        `[VirtualSociety.top] Full-stack Web3 Multiplayer server running at http://localhost:${boundPort}`,
+      );
+      const shutdown = () => {
+        instance
+          .close()
+          .then(() => process.exit(0))
+          .catch(() => process.exit(1));
+      };
+      process.on('SIGINT', shutdown);
+      process.on('SIGTERM', shutdown);
+    })
+    .catch((err) => {
+      console.error('[VirtualSociety] Fatal boot error:', err);
+      process.exit(1);
+    });
+}

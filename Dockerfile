@@ -16,6 +16,12 @@ RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force
 COPY server.ts ./
 COPY dist ./dist
 
+# The leaderboard state file is written here. The base image owns /app as root and the
+# server runs unprivileged, so without this the first write fails and the leaderboard
+# silently falls back to memory only. Created before USER, so it is owned by node.
+RUN mkdir -p /app/data && chown node:node /app/data
+ENV DATA_DIR=/app/data
+
 ENV NODE_ENV=production
 # The host chooses the port; 8080 is the default several of them expect.
 ENV PORT=8080

@@ -292,6 +292,7 @@ export function GameCanvas({
   const syncCosmeticsFnRef = useRef<
     ((veh: VehicleId, top: TopperId) => void) | null
   >(null);
+  const clearInputsFnRef = useRef<(() => void) | null>(null);
   const prevLevelRef = useRef<number>(activeLevel);
   const prevNonceRef = useRef<number>(runNonce);
 
@@ -1629,6 +1630,7 @@ export function GameCanvas({
         emitHudSnapshot();
       }
     };
+    clearInputsFnRef.current = clearAllInputs;
     buildCityScene(levelRef.current, true);
 
     // 5. Unified Input Listeners (held vs justPressed, Space buffer, focus-loss reset, pointer steer)
@@ -1645,6 +1647,9 @@ export function GameCanvas({
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (isTypingInInput(e.target) || isTypingInInput(document.activeElement)) {
+        return;
+      }
+      if (e.metaKey || e.ctrlKey || e.altKey) {
         return;
       }
       if (
@@ -2446,7 +2451,7 @@ export function GameCanvas({
               wantsBoost,
               wantsDrift: demoState.active
                 ? Boolean(demoOut?.wantsDrift)
-                : keysHeld.has('KeyC'),
+                : keysHeld.has('ShiftLeft') || keysHeld.has('ShiftRight'),
             },
             currentCity,
             simDt,
@@ -3174,7 +3179,7 @@ export function GameCanvas({
       }
 
       // Broadcast local player vehicle state at 15Hz & interpolate remote multiplayer vehicles in 3D
-      if (currentPhase === GamePhase.Playing && curId) {
+      if (currentPhase === GamePhase.Playing && curId && !demoState.active) {
         multiplayerClient.sendPlayerState({
           roomLevel: currentCity.config.level,
           x: truckState.x,
@@ -3801,6 +3806,13 @@ export function GameCanvas({
   useEffect(() => {
     syncCosmeticsFnRef.current?.(selectedVehicle, selectedTopper);
   }, [selectedVehicle, selectedTopper]);
+
+  // Clear held driving inputs whenever game leaves Playing (e.g. pausing via HUD click or modal shortcut)
+  useEffect(() => {
+    if (phase !== GamePhase.Playing) {
+      clearInputsFnRef.current?.();
+    }
+  }, [phase]);
 
   return (
     <div

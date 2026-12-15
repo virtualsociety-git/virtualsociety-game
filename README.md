@@ -35,6 +35,13 @@ NODE_ENV=production npm start
 
 Node 22.18 or newer, because `start` runs the TypeScript server directly.
 
+Before shipping a change:
+
+```bash
+npm run check        # types only
+npm test             # server contract tests + the game rules
+```
+
 ## Deployment
 
 `dist/` is committed, and the host does not build it. The deploy builds in a
@@ -58,9 +65,12 @@ because everything else is only needed to build the client.
 
 | variable | needed | what it does |
 |---|---|---|
-| `SESSION_SECRET` | production | signs sign-in sessions. Unset means a random key per boot, so every deploy logs players out |
-| `APP_URL` | production | the public origin, used when building links |
+| `SESSION_SECRET` | production | signs sign-in sessions, 32+ characters. Unset in production is a hard boot failure, because a random key per boot logs every player out |
+| `TRUST_PROXY` | behind a proxy | how many proxies sit in front. Defaults to `1` when `NODE_ENV=production`, `false` otherwise. Without it every visitor shares the proxy's IP and the rate limits become global |
+| `DATA_DIR` | optional | where `virtualsociety-state.json` is written. Defaults to `./data`, which must be writable |
 | `FREENAME_API_KEY` | optional | raises the rate limit on `.virtualsociety` name lookups. The public resolver answers without it |
+| `POLYGON_RPC_URL` | optional | comma-separated Polygon RPC endpoints. Defaults to public ones |
+| `CSP_HEADER_VALUE` | optional | only `frame-ancestors` is read, to allow framing by one origin. Defaults to `'none'` |
 
 None of these are in the repository. See `.env.example`.
 

@@ -1009,4 +1009,125 @@ test('45-second Autopilot Demo Director choreographs all 5 scenes, swaps fleet v
   assert.equal(triggeredShieldSave, true, 'Scene 4 must showcase the Wrench Pit-Stop shield save');
 });
 
+test('server computeMaxPlausibleRawScore strictly bounds maximum real calculateDeliveryScore runs without false rejections', async () => {
+  const { computeMaxPlausibleRawScore } = await import('../../server');
+
+  for (const [level, stopCount] of [
+    [1, 6],
+    [3, 12],
+    [5, 20],
+    [8, 25],
+  ] as const) {
+    let combo = 0;
+    let totalRawScore = 75 + 250 + 2850 + 600; // Rocket start + rival + remaining-time mastery + road bonuses
+    for (let i = 0; i < stopCount; i++) {
+      const res = calculateDeliveryScore(combo, 4.0, true, level, ParcelKind.HotExpress, true, {
+        bullseye: true,
+        thermalTimer: 10.0,
+        vipRole: 'mayor',
+        ticketsCount: 0,
+      });
+      combo = res.nextCombo;
+      totalRawScore += res.pointsAwarded + 150; // include boomerang bonus
+    }
+    const ceiling = computeMaxPlausibleRawScore({
+      deliveredCount: stopCount,
+      level,
+      maxCombo: combo,
+    });
+    assert.ok(
+      totalRawScore <= ceiling,
+      `Level ${level} (${stopCount} deliveries, combo ${combo}): real max score ${totalRawScore} exceeded ceiling ${ceiling}`,
+    );
+
+    const realisticDurationMs = Math.max(12_000, stopCount * 2_200);
+    const timedCeiling = computeMaxPlausibleRawScore({
+      deliveredCount: stopCount,
+      level,
+      maxCombo: combo,
+      runDurationMs: realisticDurationMs,
+    });
+    assert.ok(
+      totalRawScore <= timedCeiling,
+      `Level ${level} (${stopCount} deliveries in ${realisticDurationMs}ms): real max score ${totalRawScore} exceeded timed ceiling ${timedCeiling}`,
+    );
+  }
+
+  const bogus6sCeiling = computeMaxPlausibleRawScore({
+    deliveredCount: 30,
+    level: 1,
+    maxCombo: 60,
+    runDurationMs: 6_000,
+  });
+  assert.ok(
+    bogus6sCeiling < 25_000,
+    `30 deliveries in 6s must be tightly capped, got ${bogus6sCeiling}`,
+  );
+});
+
+test('walletClient helpers format clean HTTP status errors on non-JSON HTML error bodies', async () => {
+  const {
+    addWalletDomain,
+    fetchCommunityStatus,
+    fetchLeaderboard,
+    resolveVirtualSocietyDomain,
+    selectWalletDomain,
+    signInAsGuest,
+    submitLeaderboardRun,
+    syncWalletPolygonDomains,
+  } = await import('../web3/walletClient');
+
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response('<html><body><h1>502 Bad Gateway</h1></body></html>', {
+      status: 502,
+      statusText: 'Bad Gateway',
+      headers: { 'Content-Type': 'text/html' },
+    })) as typeof fetch;
+
+  const dummyIdentity = {
+    id: 'wallet:0x1111111111111111111111111111111111111111',
+    displayName: 'corp',
+    walletAddress: '0x1111111111111111111111111111111111111111',
+    domain: 'corp.virtualsociety',
+    domainVerified: true,
+    authKind: 'verified_domain' as const,
+    accentColor: '#22d3ee',
+    scoreMultiplier: 1.25,
+    ownedDomains: [],
+    nameHistory: [],
+    token: 'tok',
+  };
+
+  try {
+    const calls: Promise<unknown>[] = [
+      resolveVirtualSocietyDomain('corp.virtualsociety'),
+      addWalletDomain(dummyIdentity, 'corp.virtualsociety'),
+      selectWalletDomain(dummyIdentity, 'corp.virtualsociety'),
+      syncWalletPolygonDomains(dummyIdentity),
+      signInAsGuest('Rider'),
+      fetchLeaderboard(),
+      fetchCommunityStatus(),
+      submitLeaderboardRun(dummyIdentity, {
+        score: 1000,
+        level: 1,
+        deliveredCount: 3,
+        maxCombo: 2,
+        vehicleId: 'classic_van' as never,
+      }),
+    ];
+
+    for (const promise of calls) {
+      await assert.rejects(promise, (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /502 Bad Gateway/);
+        assert.doesNotMatch(err.message, /Unexpected token/i);
+        return true;
+      });
+    }
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+
 

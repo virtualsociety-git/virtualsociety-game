@@ -12,7 +12,8 @@
     "start": "node server.ts",
     "build": "vite build",
     "preview": "vite preview",
-    "check": "tsc --noEmit"
+    "check": "tsc --noEmit",
+    "test": "node --test test/server.test.ts && node --import tsx --test src/game/rules.test.ts"
   },
   "dependencies": {
     "dotenv": "^17.2.3",
