@@ -1129,10 +1129,15 @@ test('Polygon collection (0x465ea4...bee65): auto-discovers .virtualsociety doma
       supportedChain: string;
       polygonContract: string;
       openseaCollection: string;
+      registrar: string;
     };
     assert.equal(statusJson.supportedChain, 'POLYGON');
     assert.equal(statusJson.polygonContract, FREENAME_POLYGON_CONTRACT);
     assert.equal(statusJson.openseaCollection, FREENAME_OPENSEA_COLLECTION_URL);
+    assert.equal(
+      statusJson.registrar,
+      'https://freename.com/discover/virtualsociety?ref=analyze-alan-okay',
+    );
 
     // 2. Sign in WITHOUT entering a domain -> automatically discovers both Polygon .virtualsociety domains
     const nonceRes = await fetch(`${base}/api/auth/nonce`, {

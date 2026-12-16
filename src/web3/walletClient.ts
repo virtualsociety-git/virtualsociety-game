@@ -12,6 +12,37 @@ export const FREENAME_POLYGON_CONTRACT =
 export const FREENAME_OPENSEA_COLLECTION_URL =
   'https://opensea.io/collection/freename-domains';
 
+export const FREENAME_TLD = 'virtualsociety';
+/** The owner's Freename referral: a sale through these links pays the royalty. */
+export const FREENAME_REFERRAL_CODE = 'analyze-alan-okay';
+/**
+ * No keyword typed: Freename's per-TLD page. The extension is in its route, so a
+ * visitor cannot register the word on a different TLD.
+ */
+export const FREENAME_DISCOVER_URL = `https://freename.com/discover/${FREENAME_TLD}?ref=${FREENAME_REFERRAL_CODE}`;
+
+/**
+ * Where a "Mint" or "Register" link goes.
+ *
+ * With a keyword it is Freename's result page for that exact name - the full
+ * name including `.virtualsociety`, so the visitor sees results for the right
+ * TLD. With no keyword it is the per-TLD discover page, where the extension is
+ * fixed by the route. The two pages are not interchangeable: the result page
+ * needs a full name to pre-fill, and the discover page is what a generic button
+ * should open.
+ */
+export function freenameSearchUrl(domain?: string | null): string {
+  const cleaned = String(domain ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/^\.+|\.+$/g, '');
+  if (!cleaned) return FREENAME_DISCOVER_URL;
+  const fullName = cleaned.includes('.')
+    ? cleaned
+    : `${cleaned}.${FREENAME_TLD}`;
+  return `https://freename.com/result/?search=${encodeURIComponent(fullName)}&type=WEB3_SLD&ref=${FREENAME_REFERRAL_CODE}`;
+}
+
 declare global {
   interface Window {
     ethereum?: {

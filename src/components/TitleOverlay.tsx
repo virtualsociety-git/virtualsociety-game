@@ -28,8 +28,10 @@ import {
 } from '../web3/types';
 import {
   extractDomainLabel,
+  FREENAME_DISCOVER_URL,
   FREENAME_OPENSEA_COLLECTION_URL,
   FREENAME_POLYGON_CONTRACT,
+  freenameSearchUrl,
   getWalletProviderName,
   hasInjectedWallet,
   normalizeDomainInput,
@@ -243,7 +245,7 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
             Community Chat
           </button>
           <a
-            href="https://freename.com"
+            href={FREENAME_DISCOVER_URL}
             target="_blank"
             rel="noopener noreferrer"
             className="hover:text-white transition-colors whitespace-nowrap shrink-0 flex items-center gap-1"
@@ -718,7 +720,7 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
                       </div>
                     ) : lookupResult.status === 'not_found' ? (
                       <a
-                        href="https://freename.com"
+                        href={freenameSearchUrl(lookupResult.domain)}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="text-cyan-300 hover:underline inline-flex items-center gap-1"
@@ -811,7 +813,7 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
           <div className="border-t border-slate-800 pt-3.5 flex items-center justify-between text-xs text-slate-400">
             <span>Own a .virtualsociety name?</span>
             <a
-              href="https://freename.com"
+              href={FREENAME_DISCOVER_URL}
               target="_blank"
               rel="noopener noreferrer"
               className="text-cyan-300 hover:text-cyan-200 font-semibold inline-flex items-center gap-1"

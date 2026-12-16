@@ -1065,6 +1065,42 @@ test('server computeMaxPlausibleRawScore strictly bounds maximum real calculateD
   );
 });
 
+test('Freename links: keywords go to the result page, a bare button goes to discover', async () => {
+  const {
+    FREENAME_DISCOVER_URL,
+    FREENAME_REFERRAL_CODE,
+    FREENAME_TLD,
+    freenameSearchUrl,
+  } = await import('../web3/walletClient');
+
+  assert.equal(FREENAME_TLD, 'virtualsociety');
+  assert.equal(FREENAME_REFERRAL_CODE, 'analyze-alan-okay');
+  assert.equal(
+    FREENAME_DISCOVER_URL,
+    'https://freename.com/discover/virtualsociety?ref=analyze-alan-okay',
+  );
+
+  // A visitor who typed nothing lands on the per-TLD page, with the referral.
+  assert.equal(freenameSearchUrl(), FREENAME_DISCOVER_URL);
+  assert.equal(freenameSearchUrl(''), FREENAME_DISCOVER_URL);
+  assert.equal(freenameSearchUrl('  . '), FREENAME_DISCOVER_URL);
+
+  // A visitor who typed a keyword lands on the result page for that exact name,
+  // carrying the TLD and the referral - the page that shows the extension.
+  assert.equal(
+    freenameSearchUrl('midnight'),
+    'https://freename.com/result/?search=midnight.virtualsociety&type=WEB3_SLD&ref=analyze-alan-okay',
+  );
+  assert.equal(
+    freenameSearchUrl('midnight.virtualsociety'),
+    'https://freename.com/result/?search=midnight.virtualsociety&type=WEB3_SLD&ref=analyze-alan-okay',
+  );
+  assert.equal(
+    freenameSearchUrl('  Midnight.VirtualSociety  '),
+    'https://freename.com/result/?search=midnight.virtualsociety&type=WEB3_SLD&ref=analyze-alan-okay',
+  );
+});
+
 test('walletClient helpers format clean HTTP status errors on non-JSON HTML error bodies', async () => {
   const {
     addWalletDomain,

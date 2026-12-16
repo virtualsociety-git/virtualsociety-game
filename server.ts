@@ -24,6 +24,14 @@ const DEFAULT_POLYGON_RPC_URLS = [
   'https://polygon.llamarpc.com',
 ];
 const TLD = 'virtualsociety';
+/** The owner's Freename referral: a sale through these links pays the royalty. */
+const FREENAME_REFERRAL_CODE = 'analyze-alan-okay';
+/**
+ * No keyword typed: Freename's per-TLD page. The extension is in its route, so a
+ * visitor cannot register the word on a different TLD. Keyword links go to
+ * Freename's result page for that exact name, never here.
+ */
+const FREENAME_DISCOVER_URL = `https://freename.com/discover/${TLD}?ref=${FREENAME_REFERRAL_CODE}`;
 const MAX_LEADERBOARD_ENTRIES = 200;
 const DEFAULT_RECONNECT_GRACE_MS = 120_000;
 const DEFAULT_MIN_RUN_DURATION_MS = 6_000;
@@ -2669,7 +2677,7 @@ export async function createAppServer(options: ServerOptions = {}) {
     res.json({
       tld: `.${TLD}`,
       gateway: 'https://virtualsociety.top',
-      registrar: 'https://freename.com',
+      registrar: FREENAME_DISCOVER_URL,
       supportedChain: 'POLYGON',
       polygonContract: FREENAME_POLYGON_CONTRACT,
       openseaCollection: FREENAME_OPENSEA_COLLECTION_URL,

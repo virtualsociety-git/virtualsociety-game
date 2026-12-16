@@ -16,6 +16,7 @@ import { Web3Identity } from '../web3/types';
 import {
   addWalletDomain,
   extractDomainLabel,
+  FREENAME_DISCOVER_URL,
   FREENAME_OPENSEA_COLLECTION_URL,
   FREENAME_POLYGON_CONTRACT,
   normalizeDomainInput,
@@ -447,7 +448,7 @@ export const DomainManagerModal: React.FC<DomainManagerModalProps> = ({
         {/* Footer */}
         <div className="flex items-center justify-between gap-3 pt-2 border-t border-slate-800">
           <a
-            href="https://freename.com"
+            href={FREENAME_DISCOVER_URL}
             target="_blank"
             rel="noopener noreferrer"
             className="text-xs text-cyan-300 hover:text-cyan-200 inline-flex items-center gap-1"
