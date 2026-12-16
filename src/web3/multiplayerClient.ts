@@ -1,3 +1,4 @@
+import { appWsUrl } from '../appPaths';
 import { TopperId, VehicleId } from '../game/types';
 import {
   ChatMessage,
@@ -119,12 +120,10 @@ class VirtualSocietyMultiplayerClient {
       this.reconnectTimer = null;
     }
 
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${proto}//${window.location.host}/ws`;
     this.callbacks.onStatusChange?.('connecting');
 
     try {
-      const socket = new WebSocket(wsUrl);
+      const socket = new WebSocket(appWsUrl());
       this.ws = socket;
 
       socket.onopen = () => {

@@ -1,3 +1,4 @@
+import { appPath } from '../appPaths';
 import { ethers } from 'ethers';
 import {
   FreenameResolutionResult,
@@ -126,7 +127,7 @@ export async function resolveVirtualSocietyDomain(
 ): Promise<FreenameResolutionResult> {
   const normalized = normalizeDomainInput(domainInput);
   const res = await fetch(
-    `/api/web3/resolve/${encodeURIComponent(normalized)}`,
+    appPath(`/api/web3/resolve/${encodeURIComponent(normalized)}`),
   );
   const data = await readJsonSafe<FreenameResolutionResult & { error?: string }>(
     res,
@@ -165,7 +166,7 @@ export async function signInWithWeb3Wallet(domainInput?: string): Promise<{
     ? normalizeDomainInput(domainInput)
     : undefined;
 
-  const nonceRes = await fetch('/api/auth/nonce', {
+  const nonceRes = await fetch(appPath('/api/auth/nonce'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ address, domain }),
@@ -185,7 +186,7 @@ export async function signInWithWeb3Wallet(domainInput?: string): Promise<{
 
   const signature = await signer.signMessage(nonceData.message);
 
-  const verifyRes = await fetch('/api/auth/verify', {
+  const verifyRes = await fetch(appPath('/api/auth/verify'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ address, signature, domain }),
@@ -212,7 +213,7 @@ export async function addWalletDomain(
   domainInput: string,
   activate: boolean = true,
 ): Promise<{ identity: Web3Identity; message: string }> {
-  const res = await fetch('/api/wallet/domains/add', {
+  const res = await fetch(appPath('/api/wallet/domains/add'), {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -243,7 +244,7 @@ export async function selectWalletDomain(
   identity: Web3Identity,
   domain: string,
 ): Promise<{ identity: Web3Identity; message: string }> {
-  const res = await fetch('/api/wallet/domains/select', {
+  const res = await fetch(appPath('/api/wallet/domains/select'), {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -274,7 +275,7 @@ export async function selectWalletDomain(
 export async function syncWalletPolygonDomains(
   identity: Web3Identity,
 ): Promise<{ identity: Web3Identity; syncedCount: number; message: string }> {
-  const res = await fetch('/api/wallet/domains/sync', {
+  const res = await fetch(appPath('/api/wallet/domains/sync'), {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -304,7 +305,7 @@ export async function syncWalletPolygonDomains(
 }
 
 export async function signInAsGuest(handle?: string): Promise<Web3Identity> {
-  const res = await fetch('/api/auth/guest', {
+  const res = await fetch(appPath('/api/auth/guest'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ handle: handle?.trim() || '' }),
@@ -328,7 +329,7 @@ export async function fetchLeaderboard(): Promise<{
   totalRankedOwners: number;
   storage?: 'ok' | 'read-only';
 }> {
-  const res = await fetch('/api/leaderboard');
+  const res = await fetch(appPath('/api/leaderboard'));
   const data = await readJsonSafe<{
     entries?: LeaderboardEntry[];
     onlineCount?: number;
@@ -364,7 +365,7 @@ export async function fetchCommunityStatus(): Promise<{
   leaderboardCount: number;
   storage?: 'ok' | 'read-only';
 }> {
-  const res = await fetch('/api/community/status');
+  const res = await fetch(appPath('/api/community/status'));
   const data = await readJsonSafe<{
     tld?: string;
     supportedChain?: string;
@@ -406,7 +407,7 @@ export async function submitLeaderboardRun(
     vehicleId: VehicleId;
   },
 ): Promise<LeaderboardSubmissionResult> {
-  const res = await fetch('/api/leaderboard', {
+  const res = await fetch(appPath('/api/leaderboard'), {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',

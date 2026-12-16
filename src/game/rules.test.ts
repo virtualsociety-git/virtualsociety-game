@@ -1065,6 +1065,12 @@ test('server computeMaxPlausibleRawScore strictly bounds maximum real calculateD
   );
 });
 
+test('client request paths are relative, so one build works at /games/<slug>/ and /', async () => {
+  const { appPath } = await import('../appPaths');
+  assert.equal(appPath('/api/leaderboard'), './api/leaderboard');
+  assert.equal(appPath('api/auth/nonce'), './api/auth/nonce');
+});
+
 test('Freename links: keywords go to the result page, a bare button goes to discover', async () => {
   const {
     FREENAME_DISCOVER_URL,
