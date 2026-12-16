@@ -1,6 +1,7 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
-import { Globe, MessageSquare, ShieldCheck, Trophy } from 'lucide-react';
+import { Globe, Maximize2, MessageSquare, Minimize2, ShieldCheck, Trophy } from 'lucide-react';
 import { resetTouchControls, touchControls } from '../game/touchControls';
+import { useFullscreen } from '../game/useFullscreen';
 import { useIsTouchDevice } from '../game/useIsTouchDevice';
 import {
   GeneratedCity,
@@ -204,6 +205,11 @@ export const GameHud: React.FC<GameHudProps> = ({
   const [gasPressed, setGasPressed] = useState(false);
   const [brakePressed, setBrakePressed] = useState(false);
   const isTouchDevice = useIsTouchDevice();
+  const {
+    supported: fullscreenSupported,
+    isFullscreen,
+    toggleFullscreen,
+  } = useFullscreen();
 
   useEffect(() => {
     return () => {
@@ -692,6 +698,26 @@ export const GameHud: React.FC<GameHudProps> = ({
                     />
                   </svg>
                 </button>
+                {fullscreenSupported && (
+                  <button
+                    type="button"
+                    tabIndex={-1}
+                    aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
+                    aria-pressed={isFullscreen}
+                    title={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      toggleFullscreen();
+                    }}
+                    className="pointer-events-auto arcade-cap-gold ml-1 md:ml-1.5 z-10 w-9 h-9 md:w-11 md:h-11 rounded-xl flex items-center justify-center cursor-pointer text-white shrink-0"
+                  >
+                    {isFullscreen ? (
+                      <Minimize2 className="w-4 h-4 md:w-5 md:h-5" strokeWidth={2.6} />
+                    ) : (
+                      <Maximize2 className="w-4 h-4 md:w-5 md:h-5" strokeWidth={2.6} />
+                    )}
+                  </button>
+                )}
               </div>
             </div>
 

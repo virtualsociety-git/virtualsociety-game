@@ -1065,6 +1065,18 @@ test('server computeMaxPlausibleRawScore strictly bounds maximum real calculateD
   );
 });
 
+test('in-game HUD exposes a fullscreen toggle for entering and exiting fullscreen', async () => {
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(
+    new URL('../components/GameHud.tsx', import.meta.url),
+    'utf8',
+  );
+  assert.match(src, /useFullscreen\(\)/);
+  assert.match(src, /isFullscreen \? 'Exit fullscreen' : 'Enter fullscreen'/);
+  assert.match(src, /toggleFullscreen\(\)/);
+  assert.match(src, /isFullscreen \? \([\s\S]*?Minimize2[\s\S]*?Maximize2/);
+});
+
 test('client request paths are relative, so one build works at /games/<slug>/ and /', async () => {
   const { appPath } = await import('../appPaths');
   assert.equal(appPath('/api/leaderboard'), './api/leaderboard');
